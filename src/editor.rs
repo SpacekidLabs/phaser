@@ -1,0 +1,904 @@
+//! PHASER's window, from NAPKIN "PHASER · mockups" (sketch-1797428604) round 1: layout 1
+//! Notch map in Lime, in the ODD DIODE family look (FLANGER's layout: ink bar, black knobs,
+//! chamfered grid frames, Archivo Expanded + Inter 800).
+//!
+//! Left: MOTION (FREE / SYNC / HITS tabs, then that motion's controls) and STAGES (4 / 8 / 12,
+//! SINGLE / DUAL). Right: the notch map, the last few seconds of the phaser's response across
+//! time, worked out from each moment's own (drifting) stage frequencies, left side over right
+//! side, notches in ink, with the host's bars (and the hits in HITS). Bottom band: Depth, Centre,
+//! Feedback, Drift, Cross, Mix, Out. Header: title, the host tempo, ‹ preset → on an underline,
+//! Save, Random.
+//!
+//! Laid out at 1200 × 640 points and zoomed to the window.
+
+use crate::dsp::Rng;
+use crate::phaser::response;
+use crate::presets::{self, Library, Preset, FACTORY};
+use crate::update_check::{BannerStyle, UpdateCheck};
+use crate::{MotionParam, PhaserParams, Shared, StagesParam, SyncParam, FC, MOTION, MOTION_STEP};
+use nih_plug::prelude::*;
+use nih_plug_egui::{create_egui_editor, egui::*, EguiState};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const WIDTH: f32 = 1020.;
+pub const HEIGHT: f32 = 544.;
+/// The layout's own size; the window zooms it.
+const LAYOUT_W: f32 = 1200.;
+const MIN_WIDTH: f32 = 760.;
+const MAX_WIDTH: f32 = 1800.;
+
+/// Charcoal (menus).
+const BG: Color32 = Color32::from_rgb(0x16, 0x17, 0x19);
+/// Cream type on charcoal.
+const CREAM: Color32 = Color32::from_rgb(0xee, 0xe9, 0xdc);
+const DIM: Color32 = Color32::from_rgb(0x8d, 0x8b, 0x93);
+/// The sheet, and the knob band a shade deeper.
+const LIME: Color32 = Color32::from_rgb(0xcf, 0xe2, 0x7a);
+const LIME_DN: Color32 = Color32::from_rgb(0xbf, 0xd4, 0x5f);
+/// Ink on the sheet, and its quiet text.
+const INK: Color32 = Color32::from_rgb(0x16, 0x17, 0x19);
+const INK_DIM: Color32 = Color32::from_rgb(0x4f, 0x5c, 0x14);
+/// Box lines on charcoal.
+const LINE: Color32 = Color32::from_rgb(0x2c, 0x2d, 0x31);
+/// Quiet ink on the top bar and unpicked buttons, and the knobs' unlit ring.
+const INK_SOFT: Color32 = Color32::from_rgb(0x4f, 0x5c, 0x14);
+const RING: Color32 = Color32::from_rgb(0x9d, 0xaf, 0x48);
+
+// ---------------------------------------------------------------- layout (points)
+const HEAD: f32 = 64.;
+const BAND_TOP: f32 = 532.;
+const BOTTOM: f32 = 640.;
+/// The notch map's frame.
+const MAP: [f32; 4] = [340., 78., 846., 440.];
+/// Space above and below the two halves, and between them.
+const MAP_PAD: f32 = 30.;
+const MAP_GAP: f32 = 14.;
+/// History points per map column: the map shows TEX_W × COL_POINTS points (4.5 s at 48 kHz).
+const COL_POINTS: u64 = 4;
+/// Texture size per half (half the frame's points).
+const TEX_W: usize = 423;
+const TEX_H: usize = 92;
+const TEX_GAP: usize = 7;
+const F0: f32 = 40.;
+const F1: f32 = 18_000.;
+
+#[derive(Default)]
+enum Popup {
+    #[default]
+    None,
+    Menu,
+    Save(String),
+}
+
+struct View {
+    /// Stage frequencies, FC per history point.
+    l: Vec<f32>,
+    r: Vec<f32>,
+    env: Box<[f32; MOTION]>,
+    map: Option<TextureHandle>,
+    pixels: Vec<Color32>,
+    /// Each column's alphas (both halves), kept by the history point it was drawn from, so a
+    /// frame only works out the columns that are new.
+    cols: Vec<[u8; 2 * TEX_H]>,
+    col_of: Vec<u64>,
+    /// The Feedback, stages, Dual and sample rate the columns were drawn with.
+    drawn_with: (u32, usize, bool, u32),
+    library: Library,
+    popup: Popup,
+    loaded: Option<Preset>,
+    rng: Rng,
+}
+
+pub fn create(p: Arc<PhaserParams>, shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
+    let window = p.editor_state.clone();
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1);
+    let view = View {
+        l: vec![725.; MOTION * FC],
+        r: vec![725.; MOTION * FC],
+        env: Box::new([0.; MOTION]),
+        map: None,
+        pixels: vec![Color32::TRANSPARENT; TEX_W * (2 * TEX_H + TEX_GAP)],
+        cols: vec![[0; 2 * TEX_H]; TEX_W],
+        col_of: vec![u64::MAX; TEX_W],
+        drawn_with: (u32::MAX, 0, false, 0),
+        library: Library::user(),
+        popup: Popup::None,
+        loaded: None,
+        rng: Rng::new(seed),
+    };
+    create_egui_editor(
+        p.editor_state.clone(),
+        (view, UpdateCheck::new("phaser", "PHASER", env!("CARGO_PKG_VERSION"))),
+        |ctx, _| style(ctx),
+        move |ctx, setter, (view, update)| {
+            ctx.request_repaint_after(Duration::from_millis(30));
+            let zoom = zoom_for(window.size().0);
+            if (ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
+                ctx.set_zoom_factor(zoom);
+            }
+            if view.loaded.is_none() {
+                let name = p.preset.read().map(|n| n.trim_end_matches('*').to_string()).unwrap_or_default();
+                view.loaded = find(&view.library, &name).or_else(|| Some(presets::capture(&p)));
+            }
+            CentralPanel::default().frame(Frame::NONE.fill(BG)).show(ctx, |ui| show(ui, setter, &p, &shared, view));
+            resize_corner(ctx, &window);
+            update.show(ctx, BannerStyle { fill: LIME, ink: INK, accent: INK, line: INK_SOFT });
+        },
+    )
+}
+
+fn find(library: &Library, name: &str) -> Option<Preset> {
+    FACTORY.iter().find(|q| q.name == name).cloned().or_else(|| library.entries.iter().find(|e| e.name == name).map(|e| e.preset.clone()))
+}
+
+fn style(ctx: &Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert("inter".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/inter-latin-800-normal.ttf"))));
+    fonts.font_data.insert("wide".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/archivo-expanded-bold.ttf"))));
+    fonts.font_data.insert("mono".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/space-mono-latin-400-normal.ttf"))));
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "inter".into());
+    fonts.families.insert(FontFamily::Name("wide".into()), vec!["wide".into(), "inter".into()]);
+    fonts.families.insert(FontFamily::Name("mono".into()), vec!["mono".into()]);
+    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
+    ctx.set_fonts(fonts);
+    let mut style = (*ctx.style()).clone();
+    style.visuals = Visuals::dark();
+    style.visuals.override_text_color = Some(CREAM);
+    style.visuals.panel_fill = BG;
+    style.visuals.window_fill = BG;
+    style.visuals.window_stroke = Stroke::new(1., LIME);
+    style.visuals.window_corner_radius = CornerRadius::ZERO;
+    style.visuals.extreme_bg_color = LINE;
+    style.visuals.selection.bg_fill = LIME;
+    style.visuals.selection.stroke = Stroke::new(1., INK);
+    style.visuals.widgets.inactive.weak_bg_fill = LINE;
+    style.visuals.widgets.inactive.corner_radius = CornerRadius::ZERO;
+    style.visuals.widgets.hovered.weak_bg_fill = LIME;
+    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1., INK);
+    style.visuals.widgets.hovered.corner_radius = CornerRadius::ZERO;
+    style.visuals.widgets.active.corner_radius = CornerRadius::ZERO;
+    ctx.set_style(style);
+}
+
+/// Inter ExtraBold: labels and small numbers.
+fn bold(size: f32) -> FontId {
+    FontId::proportional(size)
+}
+/// Archivo Expanded Bold: the poster type.
+fn wide(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("wide".into()))
+}
+
+/// Text with extra space between letters (the poster's tracked capitals). Returns its rect.
+fn spaced(ui: &Ui, pos: Pos2, align: Align2, text: &str, font: FontId, color: Color32, track: f32) -> Rect {
+    let painter = ui.painter();
+    let glyphs: Vec<_> = text.chars().map(|c| painter.layout_no_wrap(c.to_string(), font.clone(), color)).collect();
+    let w: f32 = glyphs.iter().map(|g| g.size().x).sum::<f32>() + track * (glyphs.len().max(1) - 1) as f32;
+    let h = glyphs.iter().map(|g| g.size().y).fold(0., f32::max);
+    let rect = align.anchor_size(pos, vec2(w, h));
+    let mut x = rect.left();
+    for g in glyphs {
+        let gw = g.size().x;
+        painter.galley(pos2(x, rect.top()), g, color);
+        x += gw + track;
+    }
+    rect
+}
+
+/// A rectangle with its top-left and bottom-right corners cut off (the poster's frames).
+fn cham(r: Rect, c: f32) -> Vec<Pos2> {
+    vec![pos2(r.left() + c, r.top()), r.right_top(), pos2(r.right(), r.bottom() - c), pos2(r.right() - c, r.bottom()), r.left_bottom(), pos2(r.left(), r.top() + c)]
+}
+
+fn cham_fill(ui: &Ui, r: Rect, c: f32, fill: Color32) {
+    ui.painter().add(Shape::convex_polygon(cham(r, c), fill, Stroke::NONE));
+}
+
+fn cham_stroke(ui: &Ui, r: Rect, c: f32, stroke: Stroke) {
+    ui.painter().add(Shape::closed_line(cham(r.shrink(stroke.width / 2.), c), stroke));
+}
+
+/// Points → this frame's screen.
+#[derive(Clone, Copy)]
+struct At(Vec2);
+impl At {
+    fn r(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::from_min_size(pos2(x, y) + self.0, vec2(w, h))
+    }
+    fn p(&self, x: f32, y: f32) -> Pos2 {
+        pos2(x, y) + self.0
+    }
+}
+
+/// The SpaceKidLabs logo: the Lissajous mark and the wordmark, as in the sister plugins.
+fn spacekidlabs(ui: &Ui, at: Pos2, s: f32, ink: Color32) -> f32 {
+    let p = |x: f32, y: f32| pos2(at.x + (x - 16.) * s, at.y + (y - 40.) * s);
+    let mark: Vec<Pos2> = (0..=240)
+        .map(|i| {
+            let t = std::f32::consts::TAU * i as f32 / 240.;
+            p(40. + 24. * (3. * t).cos(), 40. + 24. * (2. * t).sin())
+        })
+        .collect();
+    ui.painter().add(Shape::line(mark, Stroke::new(1.25, ink)));
+    let mut right = at.x;
+    for (word, size, track, base) in [("SPACEKID", 32., 0.1, 41.92), ("LABS", 16., 1.15, 61.12)] {
+        let pitch = size * (0.612 + track);
+        for (i, c) in word.chars().enumerate() {
+            let g = ui.painter().layout_no_wrap(c.to_string(), FontId::new(size * s, FontFamily::Name("mono".into())), ink);
+            let baseline = g.rows.first().and_then(|r| r.glyphs.first()).map_or(0., |gl| gl.pos.y);
+            let pos = p(91.2 + pitch * i as f32, base) - vec2(0., baseline);
+            right = right.max(pos.x + g.size().x);
+            ui.painter().galley(pos, g, ink);
+        }
+    }
+    right
+}
+
+/// Drags a parameter: sideways for sliders, up/down for bars and numbers. Double-click resets,
+/// scroll nudges, Shift is fine.
+fn drag<P: Param>(ui: &mut Ui, rect: Rect, id: &str, p: &P, setter: &ParamSetter, vertical: bool, hint: &str) -> Response {
+    let response = ui.interact(rect, Id::new(("drag", id)), Sense::click_and_drag());
+    let drag_id = response.id.with("v");
+    if response.drag_started() {
+        setter.begin_set_parameter(p);
+        ui.data_mut(|d| d.insert_temp(drag_id, p.unmodulated_normalized_value()));
+    }
+    if response.dragged() {
+        let fine = if ui.input(|i| i.modifiers.shift) { 0.15 } else { 1. };
+        let d = response.drag_delta();
+        let span = if vertical { rect.height().max(120.) } else { rect.width() };
+        let step = if vertical { -d.y } else { d.x } / span * fine;
+        let v = (ui.data(|d| d.get_temp::<f32>(drag_id)).unwrap_or(0.) + step).clamp(0., 1.);
+        ui.data_mut(|d| d.insert_temp(drag_id, v));
+        setter.set_parameter_normalized(p, v);
+    }
+    if response.drag_stopped() {
+        setter.end_set_parameter(p);
+    }
+    // A click on a slider's track jumps there.
+    if !vertical && response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            setter.begin_set_parameter(p);
+            setter.set_parameter_normalized(p, ((pos.x - rect.left()) / rect.width()).clamp(0., 1.));
+            setter.end_set_parameter(p);
+        }
+    }
+    if response.hovered() {
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        if scroll != 0. {
+            let s = if ui.input(|i| i.modifiers.shift) { 0.0002 } else { 0.002 };
+            setter.begin_set_parameter(p);
+            setter.set_parameter_normalized(p, (p.unmodulated_normalized_value() + scroll * s).clamp(0., 1.));
+            setter.end_set_parameter(p);
+        }
+        ui.ctx().set_cursor_icon(if vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
+    }
+    if response.double_clicked() {
+        setter.begin_set_parameter(p);
+        setter.set_parameter(p, p.default_plain_value());
+        setter.end_set_parameter(p);
+    }
+    response.on_hover_text(hint)
+}
+
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+fn hz(v: f32) -> String {
+    if v >= 1000. { format!("{:.2} kHz", v / 1000.) } else { format!("{v:.0} Hz") }
+}
+
+fn pct(v: f32) -> String {
+    format!("{v:.0}%")
+}
+
+/// A slider row: name, a thin black track, a black block thumb, value.
+#[allow(clippy::too_many_arguments)]
+fn slider<P: Param>(ui: &mut Ui, at: At, y: f32, label: &str, id: &str, p: &P, value: String, setter: &ParamSetter, hint: &str) {
+    ui.painter().text(at.p(24., y), Align2::LEFT_CENTER, label, bold(13.5), INK_DIM);
+    let track = at.r(112., y - 1., 128., 2.);
+    let r = drag(ui, track.expand2(vec2(8., 10.)), id, p, setter, false, hint);
+    let v = p.unmodulated_normalized_value();
+    let hot = r.hovered() || r.dragged();
+    let painter = ui.painter();
+    painter.rect_filled(track, 0, INK);
+    let x = track.left() + track.width() * v;
+    painter.rect_filled(Rect::from_center_size(pos2(x, track.center().y), vec2(if hot { 12. } else { 10. }, 20.)), 0, INK);
+    painter.text(at.p(324., y), Align2::RIGHT_CENTER, value, bold(14.), INK);
+}
+
+/// A row of boxed choices; the picked one is filled with ink. `chamfer` cuts the bottom-right
+/// corner (the tabs). Returns the index clicked.
+fn choices(ui: &mut Ui, at: At, y: f32, h: f32, names: &[&str], picked: Option<usize>, font: FontId, chamfer: f32, id: &str, hints: &[&str]) -> Option<usize> {
+    let gap = 6.;
+    let w = (300. - gap * (names.len() - 1) as f32) / names.len() as f32;
+    let mut clicked = None;
+    for (i, name) in names.iter().enumerate() {
+        let r = at.r(24. + i as f32 * (w + gap), y, w, h);
+        let resp = ui.interact(r, Id::new((id, i)), Sense::click());
+        let on = picked == Some(i);
+        let shape = |rr: Rect| vec![rr.left_top(), rr.right_top(), pos2(rr.right(), rr.bottom() - chamfer), pos2(rr.right() - chamfer, rr.bottom()), rr.left_bottom()];
+        if on {
+            ui.painter().add(Shape::convex_polygon(shape(r), INK, Stroke::NONE));
+        } else {
+            if resp.hovered() {
+                ui.painter().add(Shape::convex_polygon(shape(r), mix(LIME, INK, 0.12), Stroke::NONE));
+            }
+            ui.painter().add(Shape::closed_line(shape(r.shrink(0.75)), Stroke::new(1.5, INK)));
+        }
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, *name, font.clone(), if on { LIME } else { INK_SOFT });
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let resp = match hints.get(i) {
+            Some(h) => resp.on_hover_text(*h),
+            None => resp,
+        };
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+fn set<P: Param>(setter: &ParamSetter, p: &P, v: P::Plain) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, view: &mut View) {
+    let at = At(ui.max_rect().min.to_vec2());
+    let painter = ui.painter().clone();
+    painter.rect_filled(at.r(0., HEAD, LAYOUT_W, BAND_TOP - HEAD), 0, LIME);
+
+    notch_map(ui, at, p, shared, view);
+
+    // ---- / MOTION
+    spaced(ui, at.p(24., 96.), Align2::LEFT_CENTER, "/ MOTION", wide(11.), INK, 2.2);
+    let motion = p.motion.value();
+    let m_idx = match motion {
+        MotionParam::Free => 0,
+        MotionParam::Sync => 1,
+        MotionParam::Hits => 2,
+    };
+    if let Some(i) = choices(ui, at, 112., 40., &["FREE", "SYNC", "HITS"], Some(m_idx), wide(13.), 8., "motion", &[
+        "Free: the sweep follows an LFO at Rate",
+        "Sync: the sweep goes up and back once per 2 bars (or the length you pick), locked to the host",
+        "Hits: loud hits push the notches up, then they glide back down",
+    ]) {
+        set(setter, &p.motion, [MotionParam::Free, MotionParam::Sync, MotionParam::Hits][i]);
+    }
+    match motion {
+        MotionParam::Free => {
+            slider(ui, at, 186., "Rate", "rate", &p.rate, format!("{:.2} Hz", p.rate.value()), setter, "How fast the sweep goes up and back");
+        }
+        MotionParam::Sync => {
+            let s = p.sync.value();
+            slider(ui, at, 186., "Rate", "sync", &p.sync, s.label().into(), setter, "One sweep up and back per this length (T = triplet, . = dotted)");
+            let quick = [SyncParam::Quarter, SyncParam::Half, SyncParam::Bar, SyncParam::Bars2, SyncParam::Bars4];
+            if let Some(i) = choices(ui, at, 214., 34., &["1/4", "1/2", "1 BAR", "2", "4"], quick.iter().position(|&q| q == s), bold(13.5), 0., "syncq", &[]) {
+                set(setter, &p.sync, quick[i]);
+            }
+        }
+        MotionParam::Hits => {
+            slider(ui, at, 186., "Sens", "sens", &p.sens, format!("{}{:.1} dB", if p.sens.value() < -0.05 { "−" } else { "" }, p.sens.value().abs()), setter, "The level that pushes the sweep all the way: lower is more sensitive");
+            slider(ui, at, 222., "Glide", "glide", &p.glide, format!("{:.0} ms", p.glide.value()), setter, "How slowly the notches glide back down after a hit");
+        }
+    }
+
+    // ---- // STAGES
+    spaced(ui, at.p(24., 288.), Align2::LEFT_CENTER, "// STAGES", wide(11.), INK, 2.2);
+    let st = StagesParam::ALL.iter().position(|&x| x == p.stages.value());
+    if let Some(i) = choices(ui, at, 304., 36., &["4", "8", "12"], st, bold(13.5), 0., "stages", &[
+        "4 stages: two notches, a gentle swirl",
+        "8 stages: four notches (the ear test's)",
+        "12 stages: six notches, deep",
+    ]) {
+        set(setter, &p.stages, StagesParam::ALL[i]);
+    }
+    let dual = p.dual.value();
+    if let Some(i) = choices(ui, at, 348., 34., &["SINGLE", "DUAL"], Some(dual as usize), wide(11.5), 0., "dual", &[
+        "Single: one chain of stages",
+        "Dual: a second chain, 2.3 times higher, mixed in: more notches, spread wider",
+    ]) {
+        set(setter, &p.dual, i == 1);
+    }
+
+    // ---- knob band
+    painter.rect_filled(at.r(0., BAND_TOP, LAYOUT_W, BOTTOM - BAND_TOP), 0, LIME_DN);
+    painter.rect_filled(at.r(0., BAND_TOP, LAYOUT_W, 3.), 0, INK);
+    let mid = (BAND_TOP + BOTTOM) / 2. + 1.;
+    painter.text(at.p(24., mid), Align2::LEFT_CENTER, "PHASE", wide(15.), INK);
+    let out_db = nih_plug::util::gain_to_db(p.output.value());
+    let xs = [150., 302., 454., 606., 758., 910., 1062.];
+    knob(ui, at, xs[0], mid, "DEPTH", "depth", &p.depth, pct(p.depth.value()), setter, false, "How far the sweep goes");
+    knob(ui, at, xs[1], mid, "CENTRE", "centre", &p.centre, hz(p.centre.value()), setter, false, "The middle of the sweep");
+    knob(ui, at, xs[2], mid, "FEEDBACK", "feedback", &p.feedback, pct(p.feedback.value()), setter, false, "Peaks between the notches: more is sharper and more vocal");
+    knob(ui, at, xs[3], mid, "DRIFT", "drift", &p.drift, pct(p.drift.value()), setter, false, "Each stage wanders a little on its own, so the notches never move quite in step. 0%: none");
+    knob(ui, at, xs[4], mid, "CROSS", "cross", &p.cross, pct(p.cross.value()), setter, false, "0%: both sides sweep together. 100%: the right sweeps the opposite way");
+    knob(ui, at, xs[5], mid, "MIX", "mix", &p.mix, pct(p.mix.value()), setter, false, "50%: the dry sound and the phased sound equally (the classic phaser). 100%: only the phased sound");
+    knob(ui, at, xs[6], mid, "OUT", "out", &p.output, format!("{}{:.1} dB", if out_db < -0.05 { "−" } else if out_db > 0.05 { "+" } else { "" }, out_db.abs()), setter, false, "Output level");
+
+    // ---- header (last, so its menu sits on top)
+    painter.rect_filled(at.r(0., 0., LAYOUT_W, HEAD), 0, LIME);
+    painter.rect_filled(at.r(0., HEAD - 3., LAYOUT_W, 3.), 0, INK);
+    header(ui, at, setter, p, shared, view);
+}
+
+/// A black knob on the band: a 270° ring (lit part in ink, from the top when it goes both ways)
+/// with a pointer, then the label and value beside it. Drag up or down anywhere on it.
+#[allow(clippy::too_many_arguments)]
+fn knob<P: Param>(ui: &mut Ui, at: At, x: f32, mid: f32, label: &str, id: &str, p: &P, value: String, setter: &ParamSetter, both_ways: bool, hint: &str) {
+    let rect = at.r(x - 4., mid - 28., 150., 56.);
+    let r = drag(ui, rect, id, p, setter, true, &format!("{hint} (drag up or down, double-click resets)"));
+    let hot = r.hovered() || r.dragged();
+    let v = p.unmodulated_normalized_value();
+    let c = at.p(x + 23., mid);
+    let rad = 20.;
+    let pi = std::f32::consts::PI;
+    let a0 = -225f32.to_radians();
+    let arc = |from: f32, to: f32| -> Vec<Pos2> {
+        let (from, to) = if to < from { (to, from) } else { (from, to) };
+        let n = ((to - from) / 0.06).ceil().max(2.) as usize;
+        (0..=n).map(|i| {
+            let a = from + (to - from) * i as f32 / n as f32;
+            c + vec2(a.cos(), a.sin()) * rad
+        }).collect()
+    };
+    let painter = ui.painter();
+    painter.add(Shape::line(arc(a0, a0 + 1.5 * pi), Stroke::new(3.5, RING)));
+    let a1 = a0 + v * 1.5 * pi;
+    let from = if both_ways { -pi / 2. } else { a0 };
+    if (a1 - from).abs() > 0.01 {
+        painter.add(Shape::line(arc(from, a1), Stroke::new(3.5, INK)));
+    }
+    if both_ways {
+        painter.line_segment([c + vec2(0., -rad - 5.), c + vec2(0., -rad - 1.)], Stroke::new(2., INK));
+    }
+    painter.line_segment([c, c + vec2(a1.cos(), a1.sin()) * rad], Stroke::new(if hot { 3.4 } else { 3. }, INK));
+    spaced(ui, at.p(x + 56., mid - 10.), Align2::LEFT_CENTER, label, wide(9.), INK, 1.6);
+    ui.painter().text(at.p(x + 56., mid + 9.), Align2::LEFT_CENTER, value, bold(17.), INK);
+}
+
+/// A label on the map with a patch of sheet behind it, so it reads over the ink.
+fn map_text(ui: &Ui, pos: Pos2, align: Align2, text: &str, font: FontId) {
+    let g = ui.painter().layout_no_wrap(text.to_string(), font, INK);
+    let r = align.anchor_size(pos, g.size());
+    ui.painter().rect_filled(r.expand2(vec2(3., 1.)), 0, LIME);
+    ui.painter().galley(r.min, g, INK);
+}
+
+/// The notch map: across, the last few seconds; up, frequency (log); left side on top, right side
+/// below. Each moment's response, worked out from that moment's own stage frequencies (drift
+/// and all) as the engine mixes it at Mix 50 %: dark where it cuts. The highest octaves fade.
+fn notch_map(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View) {
+    let written = shared.read(&mut view.l, &mut view.r, &mut view.env);
+    let frame = at.r(MAP[0], MAP[1], MAP[2], MAP[3]);
+    let c = 22.;
+    // grid
+    let grid = Stroke::new(1., mix(LIME, INK, 0.13));
+    let mut gx = frame.left();
+    while gx <= frame.right() {
+        let top = frame.top() + (c - (gx - frame.left())).max(0.);
+        let bot = frame.bottom() - (gx - (frame.right() - c)).max(0.);
+        ui.painter().line_segment([pos2(gx, top), pos2(gx, bot)], grid);
+        gx += 32.;
+    }
+    let mut gy = frame.top() + 16.;
+    while gy < frame.bottom() {
+        let l = frame.left() + (c - (gy - frame.top())).max(0.);
+        let r = frame.right() - (gy - (frame.bottom() - c)).max(0.);
+        ui.painter().line_segment([pos2(l, gy), pos2(r, gy)], grid);
+        gy += 32.;
+    }
+
+    // the map
+    let sr = f32::from_bits(shared.sample_rate.load(Relaxed)).max(8_000.);
+    let shown = TEX_W * COL_POINTS as usize;
+    let g = p.feedback.value() / 100.;
+    let n = p.stages.value().count();
+    let dual = p.dual.value();
+    let fade = |f: f32| (1. - (f / 4_000.).ln() / 4.5f32.ln()).clamp(0.15, 1.);
+    let rows: Vec<(f32, f32)> = (0..TEX_H).map(|y| {
+        let f = F0 * (F1 / F0).powf(1. - (y as f32 + 0.5) / TEX_H as f32);
+        (f, fade(f))
+    }).collect();
+    let tex_rows = 2 * TEX_H + TEX_GAP;
+    let with = (g.to_bits(), n, dual, sr.to_bits());
+    if view.drawn_with != with {
+        view.drawn_with = with;
+        view.col_of.fill(u64::MAX);
+    }
+    // Column k shows history point `newest − (TEX_W − 1 − k) × COL_POINTS`, on a grid that stays
+    // put as points arrive.
+    let newest = written.saturating_sub(1) / COL_POINTS * COL_POINTS;
+    let oldest_kept = written.saturating_sub(MOTION as u64);
+    for k in 0..TEX_W {
+        let back = (TEX_W - 1 - k) as u64 * COL_POINTS;
+        let slot = k;
+        let Some(abs) = newest.checked_sub(back) else {
+            view.cols[slot] = [0; 2 * TEX_H];
+            continue;
+        };
+        let ring = (abs / COL_POINTS) as usize % TEX_W;
+        if view.col_of[ring] != abs {
+            view.col_of[ring] = abs;
+            let mut alphas = [0u8; 2 * TEX_H];
+            if abs >= oldest_kept && abs < written {
+                let i = ((abs - oldest_kept) as usize + (MOTION - (written - oldest_kept) as usize)).min(MOTION - 1);
+                for (side, hist) in [&view.l, &view.r].into_iter().enumerate() {
+                    let fc = &hist[i * FC..(i + 1) * FC];
+                    for (y, &(f, fd)) in rows.iter().enumerate() {
+                        let m = response(f, fc, n, dual, g, 1., 1., sr);
+                        let db = 20. * (m + 1e-6).log10();
+                        let cut = (-db / 22.).clamp(0., 1.).powf(1.4);
+                        alphas[side * TEX_H + y] = ((cut * 0.95 * fd) * 255.) as u8;
+                    }
+                }
+            }
+            view.cols[ring] = alphas;
+        }
+        let alphas = &view.cols[ring];
+        for side in 0..2 {
+            let y0 = side * (TEX_H + TEX_GAP);
+            for y in 0..TEX_H {
+                view.pixels[(y0 + y) * TEX_W + k] = Color32::from_rgba_unmultiplied(0x16, 0x17, 0x19, alphas[side * TEX_H + y]);
+            }
+        }
+    }
+    let image = ColorImage { size: [TEX_W, tex_rows], pixels: view.pixels.clone() };
+    match &mut view.map {
+        Some(t) => t.set(image, TextureOptions::LINEAR),
+        None => view.map = Some(ui.ctx().load_texture("notch-map", image, TextureOptions::LINEAR)),
+    }
+    let inner = Rect::from_min_max(pos2(frame.left() + 1.5, frame.top() + MAP_PAD), pos2(frame.right() - 1.5, frame.bottom() - MAP_PAD));
+    if let Some(t) = &view.map {
+        ui.painter().image(t.id(), inner, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+    }
+    let hh = (inner.height() - MAP_GAP) / 2.;
+    let halves = [Rect::from_min_size(inner.min, vec2(inner.width(), hh)), Rect::from_min_size(pos2(inner.left(), inner.top() + hh + MAP_GAP), vec2(inner.width(), hh))];
+    let split = inner.top() + hh + MAP_GAP / 2.;
+    ui.painter().line_segment([pos2(frame.left(), split), pos2(frame.right(), split)], Stroke::new(1.5, INK));
+
+    // the host's beats and bars
+    let beat_now = f64::from_bits(shared.beat.load(Relaxed));
+    let tempo = f32::from_bits(shared.tempo.load(Relaxed));
+    let secs = shown as f32 * MOTION_STEP as f32 / sr;
+    if beat_now.is_finite() {
+        let beat_old = beat_now - (secs * tempo / 60.) as f64;
+        let x_of = |b: f64| inner.left() + ((b - beat_old) / (beat_now - beat_old)) as f32 * inner.width();
+        let mut b = beat_old.ceil();
+        while b <= beat_now {
+            let x = x_of(b);
+            let bar = (b as i64).rem_euclid(4) == 0;
+            if bar {
+                ui.painter().line_segment([pos2(x, inner.top() - 4.), pos2(x, inner.bottom() + 4.)], Stroke::new(1.2, mix(LIME, INK, 0.75)));
+                if x + 60. < frame.right() {
+                    spaced(ui, pos2(x + 6., frame.bottom() - 12.), Align2::LEFT_CENTER, &format!("BAR {}", (b / 4.).floor() as i64 + 1), wide(9.), INK, 1.8);
+                }
+            } else {
+                ui.painter().add(Shape::dashed_line(&[pos2(x, inner.top()), pos2(x, inner.bottom())], Stroke::new(1., mix(LIME, INK, 0.35)), 2., 4.));
+            }
+            b += 1.;
+        }
+    }
+
+    // HITS: the envelope under the right half
+    if p.motion.value() == MotionParam::Hits {
+        let base = inner.bottom() + 17.;
+        let pts: Vec<Pos2> = (0..TEX_W).map(|col| {
+            let i = MOTION - shown + col * shown / TEX_W;
+            pos2(inner.left() + (col as f32 + 0.5) / TEX_W as f32 * inner.width(), base - view.env[i] * 14.)
+        }).collect();
+        for w in pts.windows(2) {
+            let quad = vec![w[0], w[1], pos2(w[1].x, base), pos2(w[0].x, base)];
+            ui.painter().add(Shape::convex_polygon(quad, INK, Stroke::NONE));
+        }
+    }
+
+    // labels
+    for (k, h) in halves.iter().enumerate() {
+        map_text(ui, h.left_top() + vec2(14., 10.), Align2::LEFT_TOP, if k == 0 { "L" } else { "R" }, wide(11.));
+        for f in [100f32, 1_000., 10_000.] {
+            let y = h.bottom() - (f / F0).ln() / (F1 / F0).ln() * h.height();
+            map_text(ui, pos2(h.right() - 10., y), Align2::RIGHT_CENTER, if f >= 1000. { &["1k", "10k"][(f > 1500.) as usize] } else { "100" }, bold(11.));
+        }
+    }
+    let tag = match p.motion.value() {
+        MotionParam::Free => format!("FREE · {:.2} HZ", p.rate.value()),
+        MotionParam::Sync => format!("SYNC · {} · {:.0} BPM", p.sync.value().label(), tempo),
+        MotionParam::Hits => format!("HITS · GLIDE {:.0} MS", p.glide.value()),
+    };
+    let tag = if p.dual.value() { format!("{tag} · DUAL") } else { tag };
+    spaced(ui, pos2(frame.right() - 26., frame.top() + 15.), Align2::RIGHT_CENTER, &tag, wide(10.), INK, 2.);
+    // The sweep now: the first chain's stages' middle (log mean), each side.
+    let mid_of = |h: &[f32]| {
+        let fc = &h[(MOTION - 1) * FC..(MOTION - 1) * FC + n];
+        (fc.iter().map(|f| f.max(1.).ln()).sum::<f32>() / n as f32).exp()
+    };
+    let now = format!("L {}  ·  R {}", hz(mid_of(&view.l)).to_uppercase(), hz(mid_of(&view.r)).to_uppercase());
+    spaced(ui, pos2(frame.left() + 34., frame.top() + 15.), Align2::LEFT_CENTER, &now, bold(10.5), INK_DIM, 1.2);
+
+    cham_stroke(ui, frame, c, Stroke::new(1.5, INK));
+}
+
+// ---------------------------------------------------------------- header
+
+/// A chamfered square icon button, ink outline; filled ink when hovered.
+fn icon_button(ui: &Ui, rect: Rect, id: &str) -> (Response, Color32) {
+    let r = ui.interact(rect, Id::new(id), Sense::click());
+    let hot = r.hovered() || r.is_pointer_button_down_on();
+    if hot {
+        cham_fill(ui, rect, 8., INK);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    } else {
+        cham_stroke(ui, rect, 8., Stroke::new(1.5, INK));
+    }
+    (r, if hot { LIME } else { INK })
+}
+
+fn floppy(ui: &Ui, c: Pos2, ink: Color32) {
+    let s = Stroke::new(1.6, ink);
+    let p = |x: f32, y: f32| c + vec2(x, y);
+    ui.painter().add(Shape::line(vec![p(-7., -7.), p(4., -7.), p(7., -4.), p(7., 7.), p(-7., 7.), p(-7., -7.)], s));
+    ui.painter().add(Shape::line(vec![p(-4., -7.), p(-4., -2.), p(3., -2.), p(3., -7.)], s));
+}
+
+fn die(ui: &Ui, c: Pos2, ink: Color32) {
+    for (x, y) in [(-4., -4.), (4., -4.), (0., 0.), (-4., 4.), (4., 4.)] {
+        ui.painter().circle_filled(c + vec2(x, y), 1.8, ink);
+    }
+}
+
+fn header(ui: &mut Ui, at: At, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, view: &mut View) {
+    ui.painter().text(at.p(24., HEAD / 2.), Align2::LEFT_CENTER, "PHASER.", wide(30.), INK);
+
+    // The host tempo: what SYNC follows.
+    let tempo = f32::from_bits(shared.tempo.load(Relaxed));
+    let r = spaced(ui, at.p(548., HEAD / 2. - 3.), Align2::LEFT_CENTER, "HOST", bold(12.), INK_SOFT, 1.4);
+    let r2 = spaced(ui, pos2(r.right() + 14., r.center().y), Align2::LEFT_CENTER, &format!("{tempo:.0} BPM"), bold(12.), INK, 1.4);
+    ui.painter().rect_filled(Rect::from_min_size(pos2(r2.left(), r2.bottom() + 3.), vec2(r2.width(), 3.)), 0, INK);
+
+    let name = p.preset.read().map(|n| n.clone()).unwrap_or_default();
+    let clean = name.trim_end_matches('*').to_string();
+    let dirty = view.loaded.as_ref().is_some_and(|q| differs(q, &presets::capture(p)));
+    let shown = if clean.is_empty() { "(NO PRESET)".to_string() } else if dirty { format!("{} *", clean.to_uppercase()) } else { clean.to_uppercase() };
+
+    // ‹ PRESET → on a thick underline.
+    let box_r = at.r(695., 12., 260., 34.);
+    ui.painter().rect_filled(Rect::from_min_size(box_r.left_bottom(), vec2(box_r.width(), 3.)), 0, INK);
+    let prev = ui.interact(Rect::from_min_size(box_r.min, vec2(34., box_r.height())), Id::new("prev"), Sense::click());
+    let next = ui.interact(Rect::from_min_size(box_r.right_top() - vec2(34., 0.), vec2(34., box_r.height())), Id::new("next"), Sense::click());
+    let mid = ui.interact(box_r.shrink2(vec2(34., 0.)), Id::new("preset"), Sense::click());
+    for (i, r) in [&prev, &next].into_iter().enumerate() {
+        if r.hovered() {
+            ui.painter().rect_filled(r.rect.shrink2(vec2(4., 6.)), 0, mix(LIME, INK, 0.15));
+        }
+        // ‹ back, → next (drawn: the arrow is not in the font's latin subset).
+        let c = r.rect.center();
+        let s = Stroke::new(2., INK);
+        if i == 0 {
+            ui.painter().add(Shape::line(vec![c + vec2(2., -5.), c + vec2(-3., 0.), c + vec2(2., 5.)], s));
+        } else {
+            ui.painter().line_segment([c + vec2(-6., 0.), c + vec2(6., 0.)], s);
+            ui.painter().add(Shape::line(vec![c + vec2(1., -5.), c + vec2(6., 0.), c + vec2(1., 5.)], s));
+        }
+    }
+    ui.painter().text(box_r.center(), Align2::CENTER_CENTER, &shown, wide(15.), if mid.hovered() { INK_SOFT } else { INK });
+    if mid.hovered() || prev.hovered() || next.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let names: Vec<String> = FACTORY.iter().map(|q| q.name.to_string()).chain(view.library.entries.iter().map(|e| e.name.clone())).collect();
+    let idx = names.iter().position(|n| *n == clean);
+    let step = |d: isize| (idx.map_or(if d > 0 { -1 } else { 0 }, |i| i as isize) + d).rem_euclid(names.len() as isize) as usize;
+    if prev.clicked() {
+        load(setter, p, view, step(-1));
+    }
+    if next.clicked() {
+        load(setter, p, view, step(1));
+    }
+    if mid.clicked() {
+        view.library.refresh();
+        view.popup = if matches!(view.popup, Popup::Menu) { Popup::None } else { Popup::Menu };
+    }
+    let save = at.r(971., 12., 36., 36.);
+    let (r, ink) = icon_button(ui, save, "save");
+    if r.on_hover_text("Save preset").clicked() {
+        view.popup = Popup::Save(if FACTORY.iter().any(|q| q.name == clean) { String::new() } else { clean.clone() });
+    }
+    floppy(ui, save.center(), ink);
+    let dice = at.r(1023., 12., 36., 36.);
+    let (r, ink) = icon_button(ui, dice, "random");
+    if r.on_hover_text("Random: new motion, sweep, feedback, stages, drift and cross (Mix and Out stay)").clicked() {
+        random(setter, p, view);
+    }
+    die(ui, dice.center(), ink);
+    spacekidlabs(ui, at.p(1078., HEAD / 2.), 0.4, INK);
+
+    let ctx = ui.ctx().clone();
+    match &mut view.popup {
+        Popup::None => {}
+        Popup::Menu => {
+            let mut pick = None;
+            let area = Area::new(Id::new("preset_menu")).order(Order::Foreground).fixed_pos(box_r.left_bottom() + vec2(0., 4.)).show(&ctx, |ui| {
+                Frame::NONE.fill(BG).stroke(Stroke::new(1.5, LIME)).inner_margin(12.).show(ui, |ui| {
+                    ui.set_width(box_r.width() - 24.);
+                    ScrollArea::vertical().max_height(420.).show(ui, |ui| {
+                        ui.label(RichText::new("FACTORY").size(10.).color(DIM));
+                        for (i, n) in names.iter().enumerate() {
+                            if i == FACTORY.len() {
+                                ui.separator();
+                                ui.label(RichText::new("YOURS").size(10.).color(DIM));
+                            }
+                            let r = ui.add(Label::new(RichText::new(n.to_uppercase()).size(13.).color(if Some(i) == idx { LIME } else { CREAM })).sense(Sense::click()));
+                            if r.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if r.clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                    });
+                });
+            });
+            if let Some(i) = pick {
+                load(setter, p, view, i);
+                view.popup = Popup::None;
+            } else if area.response.clicked_elsewhere() && !mid.clicked() {
+                view.popup = Popup::None;
+            }
+        }
+        Popup::Save(text) => {
+            let mut done = None;
+            Area::new(Id::new("preset-save")).order(Order::Foreground).fixed_pos(at.p(700., 56.)).show(&ctx, |ui| {
+                Frame::NONE.fill(BG).stroke(Stroke::new(1.5, LIME)).inner_margin(12.).show(ui, |ui| {
+                    ui.set_width(300.);
+                    ui.label(RichText::new("SAVE PRESET").size(13.).color(LIME));
+                    let edit = ui.add(TextEdit::singleline(text).hint_text("Name").desired_width(276.));
+                    edit.request_focus();
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                            done = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            done = Some(false);
+                        }
+                    });
+                });
+            });
+            if let Some(save) = done {
+                let name = text.trim().to_string();
+                if save && !name.is_empty() {
+                    let q = presets::capture(p);
+                    if let Some(i) = view.library.save(&name, &q) {
+                        let saved = view.library.entries[i].name.clone();
+                        if let Ok(mut n) = p.preset.write() {
+                            *n = saved;
+                        }
+                        view.loaded = Some(q);
+                    }
+                }
+                view.popup = Popup::None;
+            }
+        }
+    }
+}
+
+fn differs(a: &Preset, b: &Preset) -> bool {
+    let close = |x: f32, y: f32, e: f32| (x - y).abs() <= e;
+    a.motion != b.motion
+        || a.sync != b.sync
+        || a.stages != b.stages
+        || a.dual != b.dual
+        || !close(a.rate, b.rate, 0.005)
+        || !close(a.centre, b.centre, 0.5)
+        || [(a.depth, b.depth), (a.feedback, b.feedback), (a.drift, b.drift), (a.cross, b.cross), (a.sens, b.sens), (a.glide, b.glide), (a.mix, b.mix), (a.output_db, b.output_db)].iter().any(|&(x, y)| !close(x, y, 0.05))
+}
+
+/// Loads entry `i` of the menu (factory first, then the user's).
+fn load(setter: &ParamSetter, p: &PhaserParams, view: &mut View, i: usize) {
+    let (name, q) = if i < FACTORY.len() {
+        (FACTORY[i].name.to_string(), FACTORY[i].clone())
+    } else if let Some(e) = view.library.entries.get(i - FACTORY.len()) {
+        (e.name.clone(), e.preset.clone())
+    } else {
+        return;
+    };
+    presets::apply(setter, p, &q);
+    if let Ok(mut n) = p.preset.write() {
+        *n = name;
+    }
+    view.loaded = Some(q);
+}
+
+/// New motion, sweep, feedback, stages, drift and cross; Mix and Out stay.
+fn random(setter: &ParamSetter, p: &PhaserParams, view: &mut View) {
+    let r = &mut view.rng;
+    let motion = (r.uniform() * 3.) as u8 % 3;
+    let q = Preset {
+        name: "",
+        motion,
+        rate: 0.04 * 10f32.powf(r.uniform()),
+        sync: [1u8, 4, 6, 7, 7, 7, 8][(r.uniform() * 7.) as usize % 7],
+        depth: r.range(45., 95.),
+        centre: 350. * 6f32.powf(r.uniform()),
+        feedback: r.range(10., 80.),
+        stages: [4u8, 8, 8, 12][(r.uniform() * 4.) as usize % 4],
+        dual: r.chance(0.3),
+        drift: r.range(0., 90.),
+        cross: [0., 30., 50., 100., 100.][(r.uniform() * 5.) as usize % 5],
+        sens: r.range(-18., -3.),
+        glide: r.range(150., 900.),
+        mix: p.mix.value(),
+        output_db: nih_plug::util::gain_to_db(p.output.value()),
+    };
+    presets::apply(setter, p, &q);
+    if let Ok(mut n) = p.preset.write() {
+        *n = "Random".into();
+    }
+    view.loaded = Some(q);
+}
+
+// ---------------------------------------------------------------- window size
+
+
+pub fn zoom_for(window_width: u32) -> f32 {
+    (window_width as f32).clamp(MIN_WIDTH, MAX_WIDTH) / LAYOUT_W
+}
+
+pub fn window_size_for(width: f32) -> (u32, u32) {
+    let width = width.clamp(MIN_WIDTH, MAX_WIDTH);
+    (width.round() as u32, (width * 640. / LAYOUT_W).round() as u32)
+}
+/// A grip in the bottom-right corner. Dragging shows the new size; letting go asks the host.
+fn resize_corner(ctx: &Context, state: &EguiState) {
+    let size = 18.;
+    let screen = ctx.screen_rect();
+    let corner = Rect::from_min_size(screen.max - vec2(size, size), vec2(size, size));
+    let zoom = ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.);
+    Area::new(Id::new("resize_corner")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        let response = ui.interact(corner, Id::new("resize_grip"), Sense::drag());
+        let grab = Id::new("resize_grab");
+        let mut wanted = None;
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let pixels = pointer.x * zoom;
+            if response.drag_started() {
+                let offset = state.size().0 as f32 - pixels;
+                ctx.data_mut(|d| d.insert_temp(grab, offset));
+            }
+            let offset = ctx.data(|d| d.get_temp::<f32>(grab)).unwrap_or_default();
+            wanted = Some(window_size_for(pixels + offset));
+        }
+        let painter = ui.painter();
+        if let Some((w, h)) = wanted.filter(|_| response.dragged()) {
+            let outline = Rect::from_min_size(screen.min, vec2(w as f32, h as f32) / zoom);
+            painter.rect_stroke(outline.shrink(1.), 4, Stroke::new(1.5, LIME), StrokeKind::Inside);
+            let label = format!("{w} × {h}  ·  {:.0}%", zoom_for(w) * 100.);
+            let at = outline.max.min(screen.max) - vec2(28., 28.);
+            let text = painter.layout_no_wrap(label, FontId::monospace(12.), CREAM);
+            let back = Rect::from_min_size(at - text.size(), text.size()).expand(6.);
+            painter.rect_filled(back, 0, BG);
+            painter.rect_stroke(back, 0, Stroke::new(1., LIME), StrokeKind::Inside);
+            painter.galley(back.min + vec2(6., 6.), text, CREAM);
+        }
+        if response.drag_stopped() {
+            if let Some(wanted) = wanted.filter(|&w| w != state.size()) {
+                state.set_requested_size(wanted);
+            }
+        }
+        if response.hovered() || response.dragged() {
+            ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
+        }
+        let color = if response.hovered() || response.dragged() { LIME } else { INK_DIM };
+        for i in 1..=3 {
+            let d = i as f32 * 4.;
+            painter.line_segment([corner.max - vec2(d + 3., 3.), corner.max - vec2(3., d + 3.)], Stroke::new(1.2, color));
+        }
+    });
+}
