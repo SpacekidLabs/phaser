@@ -28,6 +28,17 @@ pub struct Preset {
     pub glide: f32,
     pub mix: f32,
     pub output_db: f32,
+    /// 0.0.2: %, %, and the three analog switches. Files saved by 0.0.1 have none: all off.
+    #[serde(default)]
+    pub space: f32,
+    #[serde(default)]
+    pub orbit: f32,
+    #[serde(default)]
+    pub iron: bool,
+    #[serde(default)]
+    pub round: bool,
+    #[serde(default)]
+    pub dark: bool,
 }
 
 const FREE: u8 = 0;
@@ -43,7 +54,22 @@ const BARS4: u8 = 8;
 /// motion, rate Hz (Free), sync (Sync), depth, centre Hz, feedback, stages, dual, drift, cross.
 #[allow(clippy::too_many_arguments)]
 const fn q(name: &'static str, motion: u8, rate: f32, sync: u8, depth: f32, centre: f32, feedback: f32, stages: u8, dual: bool, drift: f32, cross: f32) -> Preset {
-    Preset { name, motion, rate, sync, depth, centre, feedback, stages, dual, drift, cross, sens: -12., glide: 400., mix: 50., output_db: 0. }
+    Preset { name, motion, rate, sync, depth, centre, feedback, stages, dual, drift, cross, sens: -12., glide: 400., mix: 50., output_db: 0., space: 50., orbit: 50., iron: true, round: true, dark: true }
+}
+
+/// Space %, Orbit %, Iron, Round, Dark Top (a plain `q` has all five on, as round 4's stars).
+const fn fx(mut p: Preset, space: f32, orbit: f32, iron: bool, round: bool, dark: bool) -> Preset {
+    p.space = space;
+    p.orbit = orbit;
+    p.iron = iron;
+    p.round = round;
+    p.dark = dark;
+    p
+}
+
+/// 0.0.1's sound: none of round 4's five.
+const fn clean(p: Preset) -> Preset {
+    fx(p, 0., 0., false, false, false)
 }
 
 const fn hits(mut p: Preset, sens: f32, glide: f32) -> Preset {
@@ -58,18 +84,22 @@ const fn mix(mut p: Preset, mix: f32) -> Preset {
 }
 
 pub const FACTORY: &[Preset] = &[
+    // 0.0.2: round 4's five stars (Space, Orbit, Iron, Round, Dark Top) are on unless a preset
+    // says otherwise; "Clean Drift" is 0.0.1's Two Bar Drift.
     // The ear test's stars first: round 3's CLEAN on round 2's SYNC 2 BARS, ENV SMOOTH, round 3's
     // DUAL, then round 1's SYNCED and CROSS. Depth 76 % around 725 Hz = the renders' 150..3500 Hz;
     // Hits: 78 % around 775 Hz = ENV SMOOTH's 150..4000 Hz, full push at −11.5 dB as in its render.
     q("Two Bar Drift", SYNC, 0.2, BARS2, 76., 725., 60., 8, false, 50., 100.),
+    clean(q("Clean Drift", SYNC, 0.2, BARS2, 76., 725., 60., 8, false, 50., 100.)),
     hits(q("Glide On Hits", HITS, 0.2, BARS2, 78., 775., 60., 8, false, 50., 0.), -11.5, 400.),
-    q("Dual Bars", SYNC, 0.2, BARS2, 76., 725., 50., 4, true, 0., 100.),
-    q("Bar Sync", SYNC, 0.2, BAR, 76., 725., 60., 8, false, 50., 100.),
-    q("Cross", FREE, 0.2, BAR, 76., 725., 55., 8, false, 50., 100.),
+    clean(q("Dual Bars", SYNC, 0.2, BARS2, 76., 725., 50., 4, true, 0., 100.)),
+    fx(q("Bar Sync", SYNC, 0.2, BAR, 76., 725., 60., 8, false, 50., 100.), 0., 0., true, true, false),
+    fx(q("Cross", FREE, 0.2, BAR, 76., 725., 55., 8, false, 50., 100.), 50., 0., false, true, true),
     hits(q("Dual Hits", HITS, 0.2, BARS2, 78., 775., 50., 4, true, 50., 0.), -11.5, 400.),
     // Then some more.
-    q("Slow Drift", FREE, 0.06, BAR, 70., 600., 40., 12, false, 85., 60.),
-    q("Quarter Swirl", SYNC, 0.2, QUARTER, 50., 900., 30., 4, false, 30., 50.),
+    fx(q("Slow Drift", FREE, 0.06, BAR, 70., 600., 40., 12, false, 85., 60.), 80., 30., true, false, true),
+    fx(q("Orbit Room", SYNC, 0.2, BARS4, 65., 650., 45., 8, false, 50., 100.), 100., 100., false, false, true),
+    clean(q("Quarter Swirl", SYNC, 0.2, QUARTER, 50., 900., 30., 4, false, 30., 50.)),
     q("Deep Twelve", SYNC, 0.2, BARS4, 85., 700., 70., 12, false, 50., 100.),
     hits(q("Ringing Hits", HITS, 0.2, BARS2, 80., 800., 80., 8, false, 40., 30.), -15., 250.),
     q("Wide Dual", FREE, 0.12, BAR, 80., 650., 55., 8, true, 60., 100.),
@@ -98,6 +128,11 @@ pub fn capture(p: &PhaserParams) -> Preset {
         glide: p.glide.value(),
         mix: p.mix.value(),
         output_db: util::gain_to_db(p.output.value()),
+        space: p.space.value(),
+        orbit: p.orbit.value(),
+        iron: p.iron.value(),
+        round: p.round.value(),
+        dark: p.dark.value(),
     }
 }
 
@@ -141,11 +176,16 @@ pub fn apply(setter: &ParamSetter, p: &PhaserParams, q: &Preset) {
     set(setter, &p.glide, q.glide);
     set(setter, &p.mix, q.mix);
     set(setter, &p.output, util::db_to_gain(q.output_db));
+    set(setter, &p.space, q.space);
+    set(setter, &p.orbit, q.orbit);
+    set(setter, &p.iron, q.iron);
+    set(setter, &p.round, q.round);
+    set(setter, &p.dark, q.dark);
 }
 
 /// The settings the engine runs for a preset.
 pub fn controls(q: &Preset) -> crate::phaser::Controls {
-    crate::controls(motion(q), q.rate, sync(q), q.depth, q.centre, q.feedback, stages(q), q.dual, q.drift, q.cross, q.sens, q.glide, q.mix, util::db_to_gain(q.output_db))
+    crate::controls(motion(q), q.rate, sync(q), q.depth, q.centre, q.feedback, stages(q), q.dual, q.drift, q.cross, q.sens, q.glide, q.mix, util::db_to_gain(q.output_db), q.space, q.orbit, q.iron, q.round, q.dark)
 }
 
 const EXTENSION: &str = "phaserpreset";
@@ -167,7 +207,7 @@ pub fn from_json(text: &str) -> Option<(String, Preset)> {
     let f: File = serde_json::from_str(text).ok()?;
     let p = f.preset;
     let ok = f.format == "phaser-preset"
-        && [p.rate, p.depth, p.centre, p.feedback, p.drift, p.cross, p.sens, p.glide, p.mix, p.output_db].iter().all(|v| v.is_finite())
+        && [p.rate, p.depth, p.centre, p.feedback, p.drift, p.cross, p.sens, p.glide, p.mix, p.output_db, p.space, p.orbit].iter().all(|v| v.is_finite())
         && p.motion <= 2
         && (p.sync as usize) < SyncParam::ALL.len();
     ok.then_some((f.name, p))
@@ -299,6 +339,13 @@ mod tests {
         assert_eq!(lib.entries[i].name, "My double");
         assert_eq!(lib.entries[i].preset, p);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_0_0_1_file_loads_with_the_new_controls_off() {
+        let old = r#"{"format":"phaser-preset","version":1,"name":"Old","preset":{"motion":1,"rate":0.2,"sync":7,"depth":76.0,"centre":725.0,"feedback":60.0,"stages":8,"dual":false,"drift":50.0,"cross":100.0,"sens":-12.0,"glide":400.0,"mix":50.0,"output_db":0.0}}"#;
+        let (_, p) = from_json(old).unwrap();
+        assert!(p.space == 0. && p.orbit == 0. && !p.iron && !p.round && !p.dark);
     }
 
     #[test]

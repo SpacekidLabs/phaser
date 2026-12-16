@@ -50,6 +50,27 @@ fn main() {
     let (x, sr) = read(&args[1]);
     std::fs::create_dir_all(&args[2]).unwrap();
     let bpm: f64 = args.get(3).and_then(|b| b.parse().ok()).unwrap_or(160.);
+    // `singles` as a 4th argument: Two Bar Drift with each of round 4's ideas alone, to compare
+    // with the ear test's clips.
+    if args.get(4).is_some_and(|a| a == "singles") {
+        use phaser::phaser::Controls;
+        let base = Controls { space: 0., orbit: 0., iron: false, round: false, dark: false, ..controls(&FACTORY[0]) };
+        let list = [
+            ("COPY", base),
+            ("SPACE", Controls { space: 0.5, ..base }),
+            ("ORBIT", Controls { orbit: 0.5, ..base }),
+            ("IRON", Controls { iron: true, ..base }),
+            ("ROUND", Controls { round: true, ..base }),
+            ("DARK TOP", Controls { dark: true, ..base }),
+        ];
+        for (name, c) in list {
+            let mut e = Engine::new(sr as f32);
+            e.settle(&c);
+            let y: Vec<[f32; 2]> = x.iter().enumerate().map(|(i, &s)| e.process(s, 2, &c, &Transport { tempo: bpm as f32, beat: Some(i as f64 / sr as f64 * bpm / 60.) })).collect();
+            write(&format!("{}/{}.wav", args[2], name), &y, sr);
+        }
+        return;
+    }
     for (k, q) in FACTORY.iter().enumerate() {
         let mut e = Engine::new(sr as f32);
         let c = controls(q);

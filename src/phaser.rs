@@ -12,9 +12,19 @@
 //! Motion is FREE (a cosine LFO), SYNC (a cosine locked to the host's bars; 2 bars by default)
 //! or HITS (an envelope follower, 6 ms up and Glide down: the notches glide up on the hits).
 //! CROSS moves the right side's sweep away from the left's, up to opposite.
-//! Everything is linear, so silence in, silence out.
+//!
+//! 0.0.2, from ear test round 4 ("more lush, analog and 3D"; stars SPACE, ORBIT, IRON, ROUND,
+//! DARK TOP, and the plain copy of 0.0.1), each one a control that can be off:
+//! - IRON: an input transformer. The lows (under 180 Hz) saturate softly and thicken.
+//! - ROUND: the loop of ear test rounds 1–2 instead of the zero-delay one: a 7 kHz low-pass and
+//!   soft saturation in the feedback, so the peaks are rounder.
+//! - DARK TOP: the phased sound goes through a 6 kHz low-pass, so the notches stop there and the
+//!   air above stays dry.
+//! - ORBIT: the phased sound leans left then right, a quarter cycle off the sweep.
+//! - SPACE: a few close reflections (11–31 ms, crossing sides, darkened) on the phased sound only.
+//! Nothing adds noise, so silence in, silence out.
 
-use crate::dsp::{coef, Rng};
+use crate::dsp::{coef, Biquad, Kind, Rng};
 use std::f32::consts::{PI, TAU};
 
 /// Most stages per chain.
@@ -33,10 +43,33 @@ const DRIFT_MAX: f32 = 0.24;
 const COEF_EVERY: u32 = 4;
 /// HITS attack, seconds.
 const ATTACK: f32 = 0.006;
+/// The ear test's clip sat 4.3 dB under the level its renders ran at; the two saturating
+/// stages (IRON, ROUND) are driven so the plugin does to that clip what the renders did.
+const REF: f32 = 0.6095;
+/// IRON: the lows under this (Hz) saturate as tanh(D·v)/D, then come back this much louder.
+const IRON_HZ: f32 = 180.;
+const IRON_DRIVE: f32 = 3. / REF;
+const IRON_GAIN: f32 = 1.35;
+/// ROUND: the feedback's low-pass (Hz) and the loop's soft saturation.
+const ROUND_HZ: f32 = 7_000.;
+const ROUND_DRIVE: f32 = 1.2 / REF;
+/// DARK TOP: the phased sound's low-pass (Hz).
+pub const DARK_HZ: f32 = 6_000.;
+/// ORBIT 100 %: the phased sound's sides go ±70 % (the ear test's ±35 % is Orbit 50 %).
+const ORBIT_MAX: f32 = 0.7;
+/// ORBIT in HITS, where there is no sweep cycle to follow: its own slow turn, Hz.
+const ORBIT_HITS_HZ: f32 = 0.25;
+/// SPACE: reflections as (ms, gain, from the other side?) per side, and their low-pass (Hz).
+const SPACE_TAPS: [[(f32, f32, bool); 3]; 2] = [[(11., 0.5, true), (19., 0.35, false), (29., 0.25, true)], [(13., 0.5, true), (23., 0.35, false), (31., 0.25, true)]];
+const SPACE_HZ: f32 = 5_000.;
 /// Level trim so the presets sit about as loud as dry (measured on the ear-test clip).
 const TRIM: f32 = 1.0;
 /// Dual's phased power next to one chain's (measured on the ear-test clip).
 const DUAL_POWER: f32 = 0.45;
+/// SPACE 100 %'s extra phased power (measured on the ear-test clip).
+const SPACE_POWER: f32 = 0.9;
+/// ROUND: the feedback's ring grows as 1 / (1 − g²)^this (measured on the ear-test clip).
+const ROUND_RING: f32 = 0.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -74,6 +107,13 @@ pub struct Controls {
     pub mix: f32,
     /// Output gain, linear.
     pub output: f32,
+    /// 0..1: close reflections on the phased sound (0.5 = the ear test's).
+    pub space: f32,
+    /// 0..1: how far the phased sound leans side to side (0.5 = the ear test's).
+    pub orbit: f32,
+    pub iron: bool,
+    pub round: bool,
+    pub dark: bool,
 }
 
 impl Default for Controls {
@@ -93,6 +133,11 @@ impl Default for Controls {
             glide: 0.4,
             mix: 0.5,
             output: 1.,
+            space: 0.,
+            orbit: 0.,
+            iron: false,
+            round: false,
+            dark: false,
         }
     }
 }
@@ -134,7 +179,7 @@ pub fn sweep_hz(u: f32, depth: f32, centre: f32) -> f32 {
 /// `n` stages at `fc` (two chains when `dual`), relative to the response at 0 Hz. `sr` gives the
 /// trapezoidal stages' warping. Used by the window.
 #[allow(clippy::too_many_arguments)]
-pub fn response(f: f32, fc: &[f32], n: usize, dual: bool, g: f32, a: f32, b: f32, sr: f32) -> f32 {
+pub fn response(f: f32, fc: &[f32], n: usize, dual: bool, g: f32, a: f32, b: f32, sr: f32, dark: bool) -> f32 {
     let tf = (PI * f.min(sr * 0.49) / sr).tan();
     let chain = |list: &[f32]| {
         let ph: f32 = list.iter().map(|&c| -2. * (tf / (PI * c.min(sr * 0.45) / sr).tan()).atan()).sum();
@@ -149,6 +194,14 @@ pub fn response(f: f32, fc: &[f32], n: usize, dual: bool, g: f32, a: f32, b: f32
         ((ar + br) / 2., (ai + bi) / 2.)
     } else {
         chain(&fc[..n])
+    };
+    // DARK TOP: the phased sound through 1 / (1 + j f / DARK_HZ).
+    let (wr, wi) = if dark {
+        let q = f / DARK_HZ;
+        let den = 1. + q * q;
+        ((wr + wi * q) / den, (wi - wr * q) / den)
+    } else {
+        (wr, wi)
     };
     let (r, i) = (a + b * wr, b * wi);
     let dc = (a + b / (1. - g)).abs().max(1e-6);
@@ -191,25 +244,37 @@ impl Wander {
 struct Chain {
     s: [f32; MAX_STAGES],
     g: [f32; MAX_STAGES],
+    /// ROUND: the chain's last output and the feedback's low-pass.
+    prev: f32,
+    fb_lp: f32,
 }
 
 impl Chain {
     fn new() -> Self {
-        Self { s: [0.; MAX_STAGES], g: [0.5; MAX_STAGES] }
+        Self { s: [0.; MAX_STAGES], g: [0.5; MAX_STAGES], prev: 0., fb_lp: 0. }
     }
     fn reset(&mut self) {
         self.s = [0.; MAX_STAGES];
+        self.prev = 0.;
+        self.fb_lp = 0.;
     }
+    /// `round`: the feedback low-pass's coefficient, for the ROUND loop; None is the clean one.
     #[inline]
-    fn run(&mut self, x: f32, n: usize, fb: f32) -> f32 {
-        // The chain is linear in its input: y = A·u + B. Solve u = x + fb·y in this sample.
-        let (mut a, mut b) = (1f32, 0f32);
-        for k in 0..n {
-            let ak = 2. * self.g[k] - 1.;
-            a *= ak;
-            b = ak * b + 2. * (1. - self.g[k]) * self.s[k];
-        }
-        let u = (x + fb * b) / (1. - fb * a);
+    fn run(&mut self, x: f32, n: usize, fb: f32, round: Option<f32>) -> f32 {
+        let u = if let Some(a_lp) = round {
+            // Last sample's output, darkened, fed back; the sum softly saturated.
+            self.fb_lp = (1. - a_lp) * self.prev + a_lp * self.fb_lp;
+            ((x + fb * self.fb_lp) * ROUND_DRIVE).tanh() / ROUND_DRIVE
+        } else {
+            // The chain is linear in its input: y = A·u + B. Solve u = x + fb·y in this sample.
+            let (mut a, mut b) = (1f32, 0f32);
+            for k in 0..n {
+                let ak = 2. * self.g[k] - 1.;
+                a *= ak;
+                b = ak * b + 2. * (1. - self.g[k]) * self.s[k];
+            }
+            (x + fb * b) / (1. - fb * a)
+        };
         let mut v = u;
         for k in 0..n {
             let w = self.g[k] * (v - self.s[k]);
@@ -221,6 +286,7 @@ impl Chain {
             self.reset();
             return 0.;
         }
+        self.prev = v;
         v
     }
 }
@@ -229,11 +295,22 @@ struct Side {
     chains: [Chain; 2],
     wander: [Wander; 2 * MAX_STAGES],
     drift: [f32; 2 * MAX_STAGES],
+    iron_lp: Biquad,
+    iron_bell: Biquad,
+    dark: f32,
+    /// SPACE: the phased sound's last 31 ms, and the reflections' low-pass.
+    line: Vec<f32>,
+    space_lp: f32,
 }
 
 impl Side {
-    fn new(seed: u32) -> Self {
+    fn new(seed: u32, sr: f32) -> Self {
         Self {
+            iron_lp: Biquad::new(Kind::Lp, sr, IRON_HZ, std::f32::consts::FRAC_1_SQRT_2, 0.),
+            iron_bell: Biquad::new(Kind::Peak, sr, 90., 0.8, 1.5),
+            dark: 0.,
+            line: vec![0.; ((sr * 0.033) as usize + 8).next_power_of_two()],
+            space_lp: 0.,
             chains: [Chain::new(), Chain::new()],
             wander: std::array::from_fn(|k| Wander::new(0.35 + 0.11 * (k % MAX_STAGES) as f32, seed.wrapping_mul(31).wrapping_add(k as u32 * 7919 + 1))),
             drift: [0.; 2 * MAX_STAGES],
@@ -249,12 +326,39 @@ pub struct Engine {
     env: f32,
     att: f32,
     tick: u32,
+    /// IRON and DARK TOP fade in and out (0..1) so their switches never click.
+    iron_m: f32,
+    dark_m: f32,
+    fade: f32,
+    a_round: f32,
+    a_dark: f32,
+    a_space: f32,
+    /// ORBIT's own turn in HITS, cycles.
+    orbit_ph: f64,
+    w: usize,
     pub now: Now,
 }
 
 impl Engine {
     pub fn new(sr: f32) -> Self {
-        Self { sr, sides: [Side::new(0x0a11_0001), Side::new(0x0b22_0002)], phase: 0., env: 0., att: coef(sr, ATTACK), tick: 0, now: Now::default() }
+        let pole = |hz: f32| (-TAU * hz.min(sr * 0.45) / sr).exp();
+        Self {
+            sr,
+            sides: [Side::new(0x0a11_0001, sr), Side::new(0x0b22_0002, sr)],
+            phase: 0.,
+            env: 0.,
+            att: coef(sr, ATTACK),
+            tick: 0,
+            iron_m: 0.,
+            dark_m: 0.,
+            fade: coef(sr, 0.03),
+            a_round: pole(ROUND_HZ),
+            a_dark: pole(DARK_HZ),
+            a_space: pole(SPACE_HZ),
+            orbit_ph: 0.,
+            w: 0,
+            now: Now::default(),
+        }
     }
 
     pub fn reset(&mut self) {
@@ -262,6 +366,11 @@ impl Engine {
             for c in &mut s.chains {
                 c.reset();
             }
+            s.iron_lp.reset();
+            s.iron_bell.reset();
+            s.dark = 0.;
+            s.line.fill(0.);
+            s.space_lp = 0.;
         }
         self.env = 0.;
     }
@@ -269,6 +378,8 @@ impl Engine {
     /// Works out the stage tunings for where the sweep is now (before the first sample).
     pub fn settle(&mut self, c: &Controls) {
         self.tick = 0;
+        self.iron_m = if c.iron { 1. } else { 0. };
+        self.dark_m = if c.dark { 1. } else { 0. };
         let u = self.positions([0., 0.], c, &Transport::default(), false);
         self.tune(u, c);
     }
@@ -346,17 +457,71 @@ impl Engine {
         // grows as 1 / (1 − g²) with feedback) so it stays about as loud as dry.
         let a = (2. * (1. - c.mix)).min(1.);
         let b = (2. * c.mix).min(1.);
-        // Dual averages two chains that are not in step, so the phased part carries less power.
-        let wet_power = if c.dual { DUAL_POWER } else { 1. } / (1. - g * g);
+        let space = c.space.clamp(0., 1.);
+        // Dual averages two chains that are not in step, so the phased part carries less power;
+        // SPACE's reflections add some.
+        // ROUND's darker, saturating loop rings less than the clean one.
+        let ring = (1. - g * g).powf(if c.round { ROUND_RING } else { 1. });
+        let wet_power = if c.dual { DUAL_POWER } else { 1. } / ring * (1. + SPACE_POWER * space * space);
         let trim = TRIM / (a * a + b * b * wet_power).sqrt().max(0.3);
-        let mut y = [0f32; 2];
-        for (k, out) in y.iter_mut().enumerate().take(channels.min(2)) {
+        self.iron_m += ((if c.iron { 1. } else { 0. }) - self.iron_m) * self.fade;
+        self.dark_m += ((if c.dark { 1. } else { 0. }) - self.dark_m) * self.fade;
+        let round = c.round.then_some(self.a_round);
+        let stereo = channels >= 2;
+        // The phased sound per side, and the (maybe thickened) dry it is mixed with.
+        let mut dry = input;
+        let mut wet = [0f32; 2];
+        for k in 0..if stereo { 2 } else { 1 } {
             let s = &mut self.sides[k];
-            let w1 = s.chains[0].run(input[k], n, g);
-            let wet = if c.dual { 0.5 * (w1 + s.chains[1].run(input[k], n, g)) } else { w1 };
-            *out = (a * input[k] + b * wet) * trim * c.output;
+            if self.iron_m > 1e-4 {
+                let lo = s.iron_lp.run(input[k]);
+                let z = (lo * IRON_DRIVE).tanh() / IRON_DRIVE * IRON_GAIN + (input[k] - lo);
+                dry[k] = input[k] + (s.iron_bell.run(z) - input[k]) * self.iron_m;
+            }
+            let w1 = s.chains[0].run(dry[k], n, g, round);
+            let w = if c.dual { 0.5 * (w1 + s.chains[1].run(dry[k], n, g, round)) } else { w1 };
+            s.dark = (1. - self.a_dark) * w + self.a_dark * s.dark;
+            wet[k] = w + (s.dark - w) * self.dark_m;
         }
-        if channels == 1 {
+        if !stereo {
+            wet[1] = wet[0];
+            dry[1] = dry[0];
+        }
+        // ORBIT: a quarter cycle off the sweep (its own slow turn in HITS); stereo only.
+        if stereo && c.orbit > 0. {
+            let ph = if c.motion == Motion::Hits {
+                self.orbit_ph = (self.orbit_ph + (ORBIT_HITS_HZ / self.sr) as f64).rem_euclid(1.);
+                self.orbit_ph
+            } else {
+                self.phase
+            };
+            let p = ORBIT_MAX * c.orbit.min(1.) * (TAU * ph as f32).cos();
+            wet[0] *= 1. + p;
+            wet[1] *= 1. - p;
+        }
+        // SPACE: reflections of the phased sound, crossing sides.
+        let m = self.sides[0].line.len() - 1;
+        let w = self.w;
+        self.sides[0].line[w] = wet[0];
+        self.sides[1].line[w] = wet[1];
+        if space > 0. {
+            for k in 0..2 {
+                let mut r = 0f32;
+                for &(ms, gain, cross) in &SPACE_TAPS[k] {
+                    let d = (ms * self.sr / 1000.) as usize;
+                    r += gain * self.sides[if cross { 1 - k } else { k }].line[w.wrapping_sub(d) & m];
+                }
+                let s = &mut self.sides[k];
+                s.space_lp = (1. - self.a_space) * r + self.a_space * s.space_lp;
+                wet[k] += space * s.space_lp;
+            }
+        }
+        self.w = (w + 1) & m;
+        let mut y = [0f32; 2];
+        for k in 0..2 {
+            y[k] = (a * dry[k] + b * wet[k]) * trim * c.output;
+        }
+        if !stereo {
             y[1] = y[0];
         }
         self.now.env = (self.env / c.sens.max(1e-4)).min(1.);
@@ -395,7 +560,7 @@ mod tests {
     fn silence_in_silence_out() {
         for dual in [false, true] {
             for stages in [4, 8, 12] {
-                let c = Controls { feedback: MAX_FEEDBACK, drift: 1., stages, dual, ..Default::default() };
+                let c = Controls { feedback: MAX_FEEDBACK, drift: 1., stages, dual, space: 1., orbit: 1., iron: true, round: dual, dark: true, ..Default::default() };
                 assert!(run(&c, |_| 0., 1.).iter().all(|f| f[0] == 0. && f[1] == 0.));
             }
         }
@@ -415,7 +580,8 @@ mod tests {
         for g in [0., 0.6, 0.9] {
             for (stages, dual) in [(4, false), (8, false), (12, false), (4, true), (8, true)] {
                 for motion in [Motion::Free, Motion::Sync, Motion::Hits] {
-                    let c = Controls { feedback: g, stages, dual, motion, ..Default::default() };
+                    let all = stages == 8;
+                    let c = Controls { feedback: g, stages, dual, motion, space: if all { 0.5 } else { 0. }, orbit: if all { 0.5 } else { 0. }, iron: all, round: all, dark: all, ..Default::default() };
                     lp.set(0.);
                     let y = run(&c, |t| 0.25 * colored(t), 3.);
                     let db = 20. * (rms(&y[48_000..]) / dry).log10();
@@ -440,12 +606,43 @@ mod tests {
         let mut e = Engine::new(48_000.);
         e.settle(&c);
         let fc = e.now.fc[0];
-        let r = |f: f32| response(f, &fc, 4, false, 0., 1., 1., 48_000.);
+        let r = |f: f32| response(f, &fc, 4, false, 0., 1., 1., 48_000., false);
         let notch = (0..4000).map(|i| 50. * 400f32.powf(i as f32 / 4000.)).min_by(|&x, &y| r(x).partial_cmp(&r(y)).unwrap()).unwrap();
         let y = run(&c, |t| 0.1 * (TAU * notch * t).sin(), 1.);
         let y_off = run(&c, |t| 0.1 * (TAU * 60. * t).sin(), 1.);
         let db = 20. * (rms(&y[24_000..]) / rms(&y_off[24_000..])).log10();
         assert!(db < -25., "notch at {notch:.0} Hz only {db:.1} dB");
+    }
+
+    #[test]
+    fn round_loop_at_full_feedback_stays_bounded() {
+        let c = Controls { feedback: MAX_FEEDBACK, stages: 12, round: true, iron: true, space: 1., ..Default::default() };
+        let y = run(&c, |t| (TAU * 110. * t).sin(), 2.);
+        assert!(y.iter().all(|f| f[0].is_finite() && f[0].abs() < 8.));
+    }
+
+    #[test]
+    fn orbit_leans_the_phased_sound() {
+        // Mix 100 %: only the phased sound. Orbit makes the sides' levels differ over time.
+        let c = Controls { motion: Motion::Free, rate: 1., cross: 0., drift: 0., mix: 1., orbit: 1., ..Default::default() };
+        let y = run(&c, |t| 0.2 * noise(t), 1.);
+        let (l, r) = y[..12_000].iter().fold((0f32, 0f32), |a, f| (a.0 + f[0] * f[0], a.1 + f[1] * f[1]));
+        assert!(l > r * 2., "{l} {r}");
+    }
+
+    #[test]
+    fn mono_works_with_everything_on() {
+        let c = Controls { space: 1., orbit: 1., iron: true, round: true, dark: true, ..Default::default() };
+        let mut e = Engine::new(48_000.);
+        e.settle(&c);
+        let t = Transport::default();
+        let mut sum = 0f32;
+        for i in 0..24_000 {
+            let y = e.process([0.2 * noise(i as f32 / 48_000.), 0.], 1, &c, &t);
+            assert!(y[0].is_finite() && y[0] == y[1]);
+            sum += y[0] * y[0];
+        }
+        assert!(sum > 1.);
     }
 
     #[test]

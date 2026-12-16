@@ -1,6 +1,6 @@
 [package]
 name = "phaser"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "PHASER: SpaceKidLabs phaser: clean allpass stages that each drift, single or dual, swept freely, by the bar or by the drums, sides crossed"

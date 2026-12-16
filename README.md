@@ -13,6 +13,12 @@ SpaceKidLabs' own phaser. It's a clean chain of allpass stages (4, 8 or 12, or t
 - **Centre** is the middle of the sweep.
 - **Feedback** sharpens the peaks between the notches.
 - **Drift**: each stage wanders a little on its own, so the notches never move quite in step. At 50 % each stage moves up to ±12 %, the setting starred in the ear test; at 100 % it's ±24 %.
+- **Analog** has three switches (0.0.2):
+  - **Iron**: an input transformer. The lows under 180 Hz saturate softly and thicken.
+  - **Round**: a softer, darker feedback loop, so the peaks are rounder.
+  - **Dark top**: the notches stop at 6 kHz and the air above stays dry.
+- **Space** (0.0.2): a few close reflections on the phased sound only, so it sits behind the dry sound. 50 % is the ear test's amount; 0 % is off.
+- **Orbit** (0.0.2): the phased sound leans slowly left, then right, a quarter cycle off the sweep (in Hits it turns on its own, once every 4 seconds). 50 % is the ear test's amount; 0 % is off. It does nothing on a mono track.
 - **Cross**: at 0 % both sides sweep together; at 100 % the right side sweeps the opposite way. In Free and Sync it shifts the right side's phase by up to half a cycle. In Hits it mirrors the right side's sweep.
 - **Mix**: at 50 % you hear the dry sound and the phased sound equally, the classic phaser. At 100 % you hear only the phased sound. **Out** sets the output level.
 
@@ -20,14 +26,15 @@ The output is trimmed by the mix's power, so it stays about as loud as the dry s
 
 **The notch map** shows the last 4.5 seconds of the phaser's response across time, with frequency up the side on a log scale. The left side is on top and the right side below. It's worked out from each moment's own stage frequencies, drift included. Ink marks where the response cuts. The host's beats and bars are drawn over it, and in Hits mode the input's envelope runs along the bottom.
 
-Each stage is a first-order allpass in trapezoidal form. Feedback comes from the last stage and is solved within the same sample (zero-delay), so the peaks stay in tune all the way up. There's no filter and no saturation in the loop: everything is linear, so silence in, silence out. Each stage sits at its own fixed ratio of the sweep (0.62 to 1.55, like real parts), times a slow, smooth random wander. There is no latency.
+Each stage is a first-order allpass in trapezoidal form. Feedback comes from the last stage and is solved within the same sample (zero-delay), so the peaks stay in tune all the way up. With Round and Iron off there's no filter and no saturation anywhere. Nothing adds noise, so silence in, silence out. Each stage sits at its own fixed ratio of the sweep (0.62 to 1.55, like real parts), times a slow, smooth random wander. There is no latency.
 
-The sound was picked by ear in three rounds (NAPKIN "PHASER · signature"):
+The sound was picked by ear in four rounds (NAPKIN "PHASER · signature"):
 - Round 1 stars: SYNCED, ENVELOPE, CROSS.
 - Round 2 stars: SYNC 2 BARS, ENV SMOOTH.
 - Round 3, on the phaser's sound itself: DRIFT, DUAL, CLEAN.
+- Round 4, "more lush, analog and 3D", before and after: SPACE, ORBIT, IRON, ROUND, DARK TOP, and the plain copy of 0.0.1.
 
-The first six factory presets are those stars. "Two Bar Drift" matches the CLEAN render to within 0.4 dB of the 1/3-octave spectrogram; two neighbouring ear-test takes differ by 1.7 dB.
+0.0.2 builds round 4's five stars as controls. Through the plugin, each one alone is within 0.3 to 0.7 dB (per-side 1/3-octave spectrogram) of the clip that was starred. The default preset, "Two Bar Drift", has all five on. "Clean Drift" is 0.0.1's sound, with all five off; it matches the CLEAN render to within 0.4 dB, where two neighbouring ear-test takes differ by 1.7 dB.
 
 The window was picked in NAPKIN "PHASER · mockups": layout 1, Notch map, in Lime. It uses the ODD DIODE family look.
 

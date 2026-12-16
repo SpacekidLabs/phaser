@@ -2,8 +2,9 @@
 //! Notch map in Lime, in the ODD DIODE family look (FLANGER's layout: ink bar, black knobs,
 //! chamfered grid frames, Archivo Expanded + Inter 800).
 //!
-//! Left: MOTION (FREE / SYNC / HITS tabs, then that motion's controls) and STAGES (4 / 8 / 12,
-//! SINGLE / DUAL). Right: the notch map, the last few seconds of the phaser's response across
+//! Left: MOTION (FREE / SYNC / HITS tabs, then that motion's controls), STAGES (4 / 8 / 12,
+//! SINGLE / DUAL), ANALOG (IRON, ROUND, DARK TOP on/off) and SPACE (Space, Orbit) — the last two
+//! sections are 0.0.2's, from ear test round 4. Right: the notch map, the last few seconds of the phaser's response across
 //! time, worked out from each moment's own (drifting) stage frequencies, left side over right
 //! side, notches in ink, with the host's bars (and the hits in HITS). Bottom band: Depth, Centre,
 //! Feedback, Drift, Cross, Mix, Out. Header: title, the host tempo, ‹ preset → on an underline,
@@ -83,8 +84,8 @@ struct View {
     /// frame only works out the columns that are new.
     cols: Vec<[u8; 2 * TEX_H]>,
     col_of: Vec<u64>,
-    /// The Feedback, stages, Dual and sample rate the columns were drawn with.
-    drawn_with: (u32, usize, bool, u32),
+    /// The Feedback, stages, Dual, sample rate and Dark Top the columns were drawn with.
+    drawn_with: (u32, usize, bool, u32, bool),
     library: Library,
     popup: Popup,
     loaded: Option<Preset>,
@@ -102,7 +103,7 @@ pub fn create(p: Arc<PhaserParams>, shared: Arc<Shared>) -> Option<Box<dyn Edito
         pixels: vec![Color32::TRANSPARENT; TEX_W * (2 * TEX_H + TEX_GAP)],
         cols: vec![[0; 2 * TEX_H]; TEX_W],
         col_of: vec![u64::MAX; TEX_W],
-        drawn_with: (u32::MAX, 0, false, 0),
+        drawn_with: (u32::MAX, 0, false, 0, false),
         library: Library::user(),
         popup: Popup::None,
         loaded: None,
@@ -210,6 +211,9 @@ impl At {
     fn p(&self, x: f32, y: f32) -> Pos2 {
         pos2(x, y) + self.0
     }
+    fn shift(&self, x: f32, y: f32) -> At {
+        At(self.0 + vec2(x, y))
+    }
 }
 
 /// The SpaceKidLabs logo: the Lissajous mark and the wordmark, as in the sister plugins.
@@ -316,7 +320,8 @@ fn slider<P: Param>(ui: &mut Ui, at: At, y: f32, label: &str, id: &str, p: &P, v
 /// corner (the tabs). Returns the index clicked.
 fn choices(ui: &mut Ui, at: At, y: f32, h: f32, names: &[&str], picked: Option<usize>, font: FontId, chamfer: f32, id: &str, hints: &[&str]) -> Option<usize> {
     let gap = 6.;
-    let w = (300. - gap * (names.len() - 1) as f32) / names.len() as f32;
+    // A lone box is one of a row of three switches.
+    let w = if names.len() == 1 { 96. } else { (300. - gap * (names.len() - 1) as f32) / names.len() as f32 };
     let mut clicked = None;
     for (i, name) in names.iter().enumerate() {
         let r = at.r(24. + i as f32 * (w + gap), y, w, h);
@@ -393,9 +398,9 @@ fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, vi
     }
 
     // ---- // STAGES
-    spaced(ui, at.p(24., 288.), Align2::LEFT_CENTER, "// STAGES", wide(11.), INK, 2.2);
+    spaced(ui, at.p(24., 270.), Align2::LEFT_CENTER, "// STAGES", wide(11.), INK, 2.2);
     let st = StagesParam::ALL.iter().position(|&x| x == p.stages.value());
-    if let Some(i) = choices(ui, at, 304., 36., &["4", "8", "12"], st, bold(13.5), 0., "stages", &[
+    if let Some(i) = choices(ui, at, 284., 32., &["4", "8", "12"], st, bold(13.5), 0., "stages", &[
         "4 stages: two notches, a gentle swirl",
         "8 stages: four notches (the ear test's)",
         "12 stages: six notches, deep",
@@ -403,12 +408,31 @@ fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, vi
         set(setter, &p.stages, StagesParam::ALL[i]);
     }
     let dual = p.dual.value();
-    if let Some(i) = choices(ui, at, 348., 34., &["SINGLE", "DUAL"], Some(dual as usize), wide(11.5), 0., "dual", &[
+    if let Some(i) = choices(ui, at, 322., 32., &["SINGLE", "DUAL"], Some(dual as usize), wide(11.5), 0., "dual", &[
         "Single: one chain of stages",
         "Dual: a second chain, 2.3 times higher, mixed in: more notches, spread wider",
     ]) {
         set(setter, &p.dual, i == 1);
     }
+
+    // ---- /// ANALOG: three switches, each on or off
+    spaced(ui, at.p(24., 378.), Align2::LEFT_CENTER, "/// ANALOG", wide(11.), INK, 2.2);
+    let switches: [(&str, &BoolParam, &str); 3] = [
+        ("IRON", &p.iron, "Iron: an input transformer. The lows saturate softly and thicken"),
+        ("ROUND", &p.round, "Round: a softer, darker feedback loop, so the peaks are rounder"),
+        ("DARK TOP", &p.dark, "Dark top: the notches stop at 6 kHz and the air above stays dry"),
+    ];
+    for (i, (name, param, hint)) in switches.into_iter().enumerate() {
+        let on = param.value();
+        if choices(ui, at.shift(i as f32 * 102., 0.), 392., 32., &[name], on.then_some(0), wide(10.5), 0., name, &[hint]).is_some() {
+            set(setter, param, !on);
+        }
+    }
+
+    // ---- //// SPACE
+    spaced(ui, at.p(24., 448.), Align2::LEFT_CENTER, "//// SPACE", wide(11.), INK, 2.2);
+    slider(ui, at, 474., "Space", "space", &p.space, pct(p.space.value()), setter, "Close reflections on the phased sound only, so it sits behind the dry. 0%: none");
+    slider(ui, at, 506., "Orbit", "orbit", &p.orbit, pct(p.orbit.value()), setter, "The phased sound leans slowly left, then right. 0%: none");
 
     // ---- knob band
     painter.rect_filled(at.r(0., BAND_TOP, LAYOUT_W, BOTTOM - BAND_TOP), 0, LIME_DN);
@@ -510,7 +534,8 @@ fn notch_map(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut 
         (f, fade(f))
     }).collect();
     let tex_rows = 2 * TEX_H + TEX_GAP;
-    let with = (g.to_bits(), n, dual, sr.to_bits());
+    let dark = p.dark.value();
+    let with = (g.to_bits(), n, dual, sr.to_bits(), dark);
     if view.drawn_with != with {
         view.drawn_with = with;
         view.col_of.fill(u64::MAX);
@@ -535,7 +560,7 @@ fn notch_map(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut 
                 for (side, hist) in [&view.l, &view.r].into_iter().enumerate() {
                     let fc = &hist[i * FC..(i + 1) * FC];
                     for (y, &(f, fd)) in rows.iter().enumerate() {
-                        let m = response(f, fc, n, dual, g, 1., 1., sr);
+                        let m = response(f, fc, n, dual, g, 1., 1., sr, dark);
                         let db = 20. * (m + 1e-6).log10();
                         let cut = (-db / 22.).clamp(0., 1.).powf(1.4);
                         alphas[side * TEX_H + y] = ((cut * 0.95 * fd) * 255.) as u8;
@@ -715,7 +740,7 @@ fn header(ui: &mut Ui, at: At, setter: &ParamSetter, p: &PhaserParams, shared: &
     floppy(ui, save.center(), ink);
     let dice = at.r(1023., 12., 36., 36.);
     let (r, ink) = icon_button(ui, dice, "random");
-    if r.on_hover_text("Random: new motion, sweep, feedback, stages, drift and cross (Mix and Out stay)").clicked() {
+    if r.on_hover_text("Random: new motion, sweep, feedback, stages, drift, cross, analog and space (Mix and Out stay)").clicked() {
         random(setter, p, view);
     }
     die(ui, dice.center(), ink);
@@ -796,9 +821,12 @@ fn differs(a: &Preset, b: &Preset) -> bool {
         || a.sync != b.sync
         || a.stages != b.stages
         || a.dual != b.dual
+        || a.iron != b.iron
+        || a.round != b.round
+        || a.dark != b.dark
         || !close(a.rate, b.rate, 0.005)
         || !close(a.centre, b.centre, 0.5)
-        || [(a.depth, b.depth), (a.feedback, b.feedback), (a.drift, b.drift), (a.cross, b.cross), (a.sens, b.sens), (a.glide, b.glide), (a.mix, b.mix), (a.output_db, b.output_db)].iter().any(|&(x, y)| !close(x, y, 0.05))
+        || [(a.depth, b.depth), (a.feedback, b.feedback), (a.drift, b.drift), (a.cross, b.cross), (a.sens, b.sens), (a.glide, b.glide), (a.mix, b.mix), (a.output_db, b.output_db), (a.space, b.space), (a.orbit, b.orbit)].iter().any(|&(x, y)| !close(x, y, 0.05))
 }
 
 /// Loads entry `i` of the menu (factory first, then the user's).
@@ -817,7 +845,7 @@ fn load(setter: &ParamSetter, p: &PhaserParams, view: &mut View, i: usize) {
     view.loaded = Some(q);
 }
 
-/// New motion, sweep, feedback, stages, drift and cross; Mix and Out stay.
+/// New motion, sweep, feedback, stages, drift, cross, analog and space; Mix and Out stay.
 fn random(setter: &ParamSetter, p: &PhaserParams, view: &mut View) {
     let r = &mut view.rng;
     let motion = (r.uniform() * 3.) as u8 % 3;
@@ -835,6 +863,11 @@ fn random(setter: &ParamSetter, p: &PhaserParams, view: &mut View) {
         cross: [0., 30., 50., 100., 100.][(r.uniform() * 5.) as usize % 5],
         sens: r.range(-18., -3.),
         glide: r.range(150., 900.),
+        space: [0., 0., 30., 50., 80.][(r.uniform() * 5.) as usize % 5],
+        orbit: [0., 0., 30., 50., 100.][(r.uniform() * 5.) as usize % 5],
+        iron: r.chance(0.5),
+        round: r.chance(0.5),
+        dark: r.chance(0.5),
         mix: p.mix.value(),
         output_db: nih_plug::util::gain_to_db(p.output.value()),
     };

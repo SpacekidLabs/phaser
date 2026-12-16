@@ -2,7 +2,8 @@
 //! stages, or two chains with Dual) whose stages each drift on their own, swept freely, by the
 //! host's bars or by the drums, the two sides crossed. The sound comes from the 2026-12-16 ear
 //! test (NAPKIN "PHASER · signature"); the window from NAPKIN "PHASER · mockups" round 1,
-//! layout 1 Notch map in Lime, in the ODD DIODE family look.
+//! layout 1 Notch map in Lime, in the ODD DIODE family look. 0.0.2 adds round 4's stars: Iron,
+//! Round, Dark Top, Orbit and Space.
 
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
@@ -150,6 +151,16 @@ pub struct PhaserParams {
     pub mix: FloatParam,
     #[id = "output"]
     pub output: FloatParam,
+    #[id = "space"]
+    pub space: FloatParam,
+    #[id = "orbit"]
+    pub orbit: FloatParam,
+    #[id = "iron"]
+    pub iron: BoolParam,
+    #[id = "round"]
+    pub round: BoolParam,
+    #[id = "dark"]
+    pub dark: BoolParam,
     /// The last preset picked, shown in the editor.
     #[persist = "preset"]
     pub preset: Arc<RwLock<String>>,
@@ -208,6 +219,11 @@ impl Default for PhaserParams {
             .with_unit(" dB")
             .with_value_to_string(formatters::v2s_f32_gain_to_db(1))
             .with_string_to_value(formatters::s2v_f32_gain_to_db()),
+            space: percent("Space", 50.),
+            orbit: percent("Orbit", 50.),
+            iron: BoolParam::new("Iron", true),
+            round: BoolParam::new("Round", true),
+            dark: BoolParam::new("Dark Top", true),
             preset: Arc::new(RwLock::new("Two Bar Drift".into())),
             editor_state: EguiState::from_size(editor::WIDTH as u32, editor::HEIGHT as u32),
         }
@@ -216,7 +232,7 @@ impl Default for PhaserParams {
 
 /// The controls the engine runs, from the values the controls show (also used by presets).
 #[allow(clippy::too_many_arguments)]
-pub fn controls(motion: MotionParam, rate: f32, sync: SyncParam, depth: f32, centre: f32, feedback: f32, stages: StagesParam, dual: bool, drift: f32, cross: f32, sens_db: f32, glide_ms: f32, mix: f32, output: f32) -> Controls {
+pub fn controls(motion: MotionParam, rate: f32, sync: SyncParam, depth: f32, centre: f32, feedback: f32, stages: StagesParam, dual: bool, drift: f32, cross: f32, sens_db: f32, glide_ms: f32, mix: f32, output: f32, space: f32, orbit: f32, iron: bool, round: bool, dark: bool) -> Controls {
     Controls {
         motion: motion.into(),
         rate,
@@ -232,6 +248,11 @@ pub fn controls(motion: MotionParam, rate: f32, sync: SyncParam, depth: f32, cen
         glide: glide_ms / 1000.,
         mix: mix / 100.,
         output,
+        space: space / 100.,
+        orbit: orbit / 100.,
+        iron,
+        round,
+        dark,
     }
 }
 
@@ -332,6 +353,11 @@ impl Phaser {
             p.glide.smoothed.next(),
             p.mix.smoothed.next(),
             p.output.smoothed.next(),
+            p.space.smoothed.next(),
+            p.orbit.smoothed.next(),
+            p.iron.value(),
+            p.round.value(),
+            p.dark.value(),
         )
     }
 }
