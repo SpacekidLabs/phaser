@@ -186,13 +186,14 @@ impl Default for PhaserParams {
             motion: EnumParam::new("Motion", MotionParam::Sync),
             rate: FloatParam::new("Rate", 0.2, FloatRange::Skewed { min: 0.02, max: 5., factor: FloatRange::skew_factor(-2.) })
                 .with_smoother(SmoothingStyle::Logarithmic(50.))
-                .with_step_size(0.01)
+                // No step: on this curved range a 0.01 Hz step was a fifth of the ruler at the bottom.
+                .with_value_to_string(Arc::new(|v| if v < 0.1 { format!("{v:.3}") } else { format!("{v:.2}") }))
                 .with_unit(" Hz"),
             sync: EnumParam::new("Sync", SyncParam::Bars2),
             depth: percent("Depth", 76.),
             centre: FloatParam::new("Centre", 725., FloatRange::Skewed { min: 100., max: 5_000., factor: FloatRange::skew_factor(-1.5) })
                 .with_smoother(SmoothingStyle::Logarithmic(40.))
-                .with_step_size(1.)
+                .with_value_to_string(formatters::v2s_f32_rounded(0))
                 .with_unit(" Hz"),
             feedback: FloatParam::new("Feedback", 60., FloatRange::Linear { min: 0., max: m })
                 .with_smoother(SmoothingStyle::Linear(30.))
@@ -208,7 +209,7 @@ impl Default for PhaserParams {
                 .with_unit(" dB"),
             glide: FloatParam::new("Glide", 400., FloatRange::Skewed { min: 30., max: 2000., factor: FloatRange::skew_factor(-1.5) })
                 .with_smoother(SmoothingStyle::Linear(30.))
-                .with_step_size(1.)
+                .with_value_to_string(formatters::v2s_f32_rounded(0))
                 .with_unit(" ms"),
             mix: FloatParam::new("Mix", 50., FloatRange::Linear { min: 0., max: 100. })
                 .with_smoother(SmoothingStyle::Linear(20.))
@@ -498,3 +499,33 @@ nih_export_vst3!(Phaser);
 // AU through clap-wrapper; scripts/bundle-au.py makes the .component.
 #[cfg(target_os = "macos")]
 clap_wrapper::export_auv2!();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dragging any control moves it smoothly: no value it can snap to sits more than 1% of the
+    /// control's travel away from where the pointer is (the old Rate jumped from 0.03 Hz to the
+    /// bottom of its ruler, a fifth of the way, because of its 0.01 Hz steps).
+    #[test]
+    fn no_control_jumps_when_dragged() {
+        let p = PhaserParams::default();
+        let floats: [(&str, &FloatParam); 13] = [
+            ("rate", &p.rate), ("depth", &p.depth), ("centre", &p.centre), ("feedback", &p.feedback),
+            ("drift", &p.drift), ("cross", &p.cross), ("sens", &p.sens), ("glide", &p.glide),
+            ("mix", &p.mix), ("output", &p.output), ("space", &p.space), ("orbit", &p.orbit),
+            ("rate", &p.rate),
+        ];
+        for (name, f) in floats {
+            let mut worst = (0f32, 0f32);
+            for i in 0..=4000 {
+                let n = i as f32 / 4000.;
+                let back = f.preview_normalized(f.preview_plain(n));
+                if (back - n).abs() > worst.0 {
+                    worst = ((back - n).abs(), f.preview_plain(n));
+                }
+            }
+            assert!(worst.0 < 0.01, "{name} jumps {:.1}% of its travel near {}", worst.0 * 100., worst.1);
+        }
+    }
+}

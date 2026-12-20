@@ -499,7 +499,8 @@ fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, vi
     }
     match motion {
         MotionParam::Free => {
-            head(ui, at, 24., 300., 162., "RATE", &format!("{:.2} Hz", p.rate.value()));
+            let rate = p.rate.value();
+            head(ui, at, 24., 300., 162., "RATE", &if rate < 0.1 { format!("{rate:.3} Hz") } else { format!("{rate:.2} Hz") });
             ruler(ui, at, 24., 300., 188., "rate", &p.rate, setter, "How fast the sweep goes up and back", &Ticks::Free("0.02 Hz", "5 Hz"));
         }
         MotionParam::Sync => {
