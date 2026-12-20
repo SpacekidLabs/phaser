@@ -210,9 +210,6 @@ impl At {
     fn p(&self, x: f32, y: f32) -> Pos2 {
         pos2(x, y) + self.0
     }
-    fn shift(&self, x: f32, y: f32) -> At {
-        At(self.0 + vec2(x, y))
-    }
 }
 
 /// The SpaceKidLabs logo: the Lissajous mark and the wordmark, as in the sister plugins.
@@ -300,19 +297,142 @@ fn pct(v: f32) -> String {
     format!("{v:.0}%")
 }
 
-/// A slider row: name, a thin black track, a black block thumb, value.
+/// A small heading over a ruler: the name in soft tracked capitals, the value on the right.
+fn head(ui: &Ui, at: At, x: f32, w: f32, y: f32, name: &str, value: &str) {
+    spaced(ui, at.p(x, y), Align2::LEFT_CENTER, name, wide(9.5), INK_DIM, 2.);
+    ui.painter().text(at.p(x + w, y), Align2::RIGHT_CENTER, value, bold(15.), INK);
+}
+
+/// A thin rule between the sections of the left column.
+fn hair(ui: &Ui, at: At, y: f32) {
+    ui.painter().rect_filled(at.r(24., y, 300., 1.5), 0, INK.gamma_multiply(0.25));
+}
+
+/// What a ruler's ticks say: steps (one tick each, some named) or a free range (named ends).
+enum Ticks<'a> {
+    Steps(&'a [Option<&'a str>]),
+    Free(&'a str, &'a str),
+}
+
+/// A ruler: a thin track with ticks, ink up to the value, a pointer above it. Drag sideways or
+/// click a tick; double-click resets, scroll nudges.
 #[allow(clippy::too_many_arguments)]
-fn slider<P: Param>(ui: &mut Ui, at: At, y: f32, label: &str, id: &str, p: &P, value: String, setter: &ParamSetter, hint: &str) {
-    ui.painter().text(at.p(24., y), Align2::LEFT_CENTER, label, bold(13.5), INK_DIM);
-    let track = at.r(112., y - 1., 128., 2.);
-    let r = drag(ui, track.expand2(vec2(8., 10.)), id, p, setter, false, hint);
-    let v = p.unmodulated_normalized_value();
+fn ruler<P: Param>(ui: &mut Ui, at: At, x: f32, w: f32, y: f32, id: &str, p: &P, setter: &ParamSetter, hint: &str, ticks: &Ticks) {
+    let x0 = x + 8.;
+    let track = at.r(x0, y - 1., w - 16., 2.);
+    let r = drag(ui, track.expand2(vec2(8., 16.)).translate(vec2(0., 6.)), id, p, setter, false, hint);
     let hot = r.hovered() || r.dragged();
+    let v = p.unmodulated_normalized_value();
     let painter = ui.painter();
-    painter.rect_filled(track, 0, INK);
-    let x = track.left() + track.width() * v;
-    painter.rect_filled(Rect::from_center_size(pos2(x, track.center().y), vec2(if hot { 12. } else { 10. }, 20.)), 0, INK);
-    painter.text(at.p(324., y), Align2::RIGHT_CENTER, value, bold(14.), INK);
+    let xv = track.left() + track.width() * v;
+    painter.rect_filled(track, 0, INK.gamma_multiply(0.3));
+    painter.rect_filled(Rect::from_min_max(pos2(track.left(), y - 1.5 + at.0.y), pos2(xv, y + 1.5 + at.0.y)), 0, INK);
+    let tick = |tx: f32, top: f32, width: f32, lit: bool| {
+        painter.line_segment([pos2(tx, at.0.y + y - top), pos2(tx, at.0.y + y + 4.)], Stroke::new(width, if lit { INK } else { INK.gamma_multiply(0.4) }));
+    };
+    match ticks {
+        Ticks::Steps(names) => {
+            let n = names.len().max(2) - 1;
+            let picked = (v * n as f32).round() as usize;
+            for (i, name) in names.iter().enumerate() {
+                let tx = track.left() + track.width() * i as f32 / n as f32;
+                let on = i == picked;
+                tick(tx, if on { 8. } else if name.is_some() { 4. } else { 2. }, if on { 3. } else { 1.5 }, i <= picked);
+                if let Some(name) = name {
+                    let (font, col) = if on { (wide(10.5), INK) } else { (bold(11.5), INK_DIM) };
+                    painter.text(pos2(tx, at.0.y + y + 18.), Align2::CENTER_CENTER, *name, font, col);
+                }
+            }
+        }
+        Ticks::Free(lo, hi) => {
+            for i in 0..=20 {
+                let f = i as f32 / 20.;
+                tick(track.left() + track.width() * f, if i % 5 == 0 { 6. } else { 3. }, 1.2, f <= v);
+            }
+            painter.text(pos2(track.left(), at.0.y + y + 18.), Align2::LEFT_CENTER, *lo, bold(11.), INK_DIM);
+            painter.text(pos2(track.right(), at.0.y + y + 18.), Align2::RIGHT_CENTER, *hi, bold(11.), INK_DIM);
+        }
+    }
+    let s = if hot { 7.5 } else { 6. };
+    let ty = at.0.y + y - 8.;
+    painter.add(Shape::convex_polygon(vec![pos2(xv - s, ty - s), pos2(xv + s, ty - s), pos2(xv, ty)], INK, Stroke::NONE));
+}
+
+/// A row of joined boxes (one outline, lines between); the picked one is filled with ink.
+#[allow(clippy::too_many_arguments)]
+fn row(ui: &mut Ui, at: At, x: f32, y: f32, w: f32, h: f32, names: &[&str], picked: Option<usize>, id: &str, hints: &[&str]) -> Option<usize> {
+    let cw = w / names.len() as f32;
+    let mut clicked = None;
+    for (i, name) in names.iter().enumerate() {
+        let r = at.r(x + i as f32 * cw, y, cw, h);
+        let resp = ui.interact(r, Id::new((id, i)), Sense::click());
+        let on = picked == Some(i);
+        if on {
+            ui.painter().rect_filled(r, 0, INK);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, 0, mix(LIME, INK, 0.12));
+        }
+        if i > 0 {
+            ui.painter().rect_filled(Rect::from_min_size(r.left_top(), vec2(1.5, h)), 0, INK);
+        }
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, *name, wide(12.), if on { LIME } else { INK_SOFT });
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let resp = match hints.get(i) {
+            Some(t) => resp.on_hover_text(*t),
+            None => resp,
+        };
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    ui.painter().rect_stroke(at.r(x, y, w, h).shrink(0.75), 0, Stroke::new(1.5, INK), StrokeKind::Inside);
+    clicked
+}
+
+/// An on/off switch with its name before it, right edge at `right`. Returns true when clicked.
+#[allow(clippy::too_many_arguments)]
+fn switch(ui: &mut Ui, at: At, right: f32, cy: f32, name: &str, on: bool, id: &str, hint: &str) -> bool {
+    let sw = at.r(right - 38., cy - 10., 38., 20.);
+    let label = spaced(ui, pos2(sw.left() - 10., sw.center().y), Align2::RIGHT_CENTER, name, wide(10.5), INK, 1.2);
+    let resp = ui.interact(sw.union(label).expand(4.), Id::new(("switch", id)), Sense::click()).on_hover_text(hint);
+    let painter = ui.painter();
+    if on {
+        painter.rect_filled(sw, 0, INK);
+        painter.rect_filled(Rect::from_min_size(pos2(sw.right() - 16., sw.top() + 3.), vec2(13., 14.)), 0, LIME);
+    } else {
+        if resp.hovered() {
+            painter.rect_filled(sw, 0, mix(LIME, INK, 0.12));
+        }
+        painter.rect_stroke(sw, 0, Stroke::new(1.5, INK), StrokeKind::Inside);
+        painter.rect_filled(Rect::from_min_size(pos2(sw.left() + 3., sw.top() + 3.), vec2(13., 14.)), 0, INK);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// A tick box, the switch's name and a few words on what it does. The whole row clicks.
+fn tick_row(ui: &mut Ui, at: At, cy: f32, name: &str, what: &str, on: bool, hint: &str) -> bool {
+    let rect = at.r(20., cy - 11., 308., 22.);
+    let resp = ui.interact(rect, Id::new(("tick", name)), Sense::click()).on_hover_text(hint);
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(rect, 0, mix(LIME, INK, 0.07));
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let b = at.r(24., cy - 8., 16., 16.);
+    if on {
+        painter.rect_filled(b, 0, INK);
+        painter.add(Shape::line(vec![b.min + vec2(3.5, 8.), b.min + vec2(6.5, 11.5), b.min + vec2(12.5, 4.)], Stroke::new(2., LIME)));
+    } else {
+        painter.rect_stroke(b, 0, Stroke::new(1.5, INK), StrokeKind::Inside);
+    }
+    spaced(ui, at.p(52., cy), Align2::LEFT_CENTER, name, wide(10.5), if on { INK } else { INK_SOFT }, 0.8);
+    painter.text(at.p(152., cy), Align2::LEFT_CENTER, what, bold(12.), INK_DIM);
+    resp.clicked()
 }
 
 /// A row of boxed choices; the picked one is filled with ink. `chamfer` cuts the bottom-right
@@ -363,15 +483,15 @@ fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, vi
 
     waves(ui, at, p, shared, view);
 
-    // ---- / MOTION
-    spaced(ui, at.p(24., 96.), Align2::LEFT_CENTER, "/ MOTION", wide(11.), INK, 2.2);
+    // ---- / MOTION (left section: layout A "Ruler", NAPKIN round 3)
+    spaced(ui, at.p(24., 90.), Align2::LEFT_CENTER, "/ MOTION", wide(11.), INK, 2.2);
     let motion = p.motion.value();
     let m_idx = match motion {
         MotionParam::Free => 0,
         MotionParam::Sync => 1,
         MotionParam::Hits => 2,
     };
-    if let Some(i) = choices(ui, at, 112., 40., &["FREE", "SYNC", "HITS"], Some(m_idx), wide(13.), 8., "motion", &[
+    if let Some(i) = choices(ui, at, 104., 34., &["FREE", "SYNC", "HITS"], Some(m_idx), wide(12.5), 8., "motion", &[
         "Free: the sweep follows an LFO at Rate",
         "Sync: the sweep goes up and back once per 2 bars (or the length you pick), locked to the host",
         "Hits: loud hits push the notches up, then they glide back down",
@@ -380,26 +500,37 @@ fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, vi
     }
     match motion {
         MotionParam::Free => {
-            slider(ui, at, 186., "Rate", "rate", &p.rate, format!("{:.2} Hz", p.rate.value()), setter, "How fast the sweep goes up and back");
+            head(ui, at, 24., 300., 162., "RATE", &format!("{:.2} Hz", p.rate.value()));
+            ruler(ui, at, 24., 300., 188., "rate", &p.rate, setter, "How fast the sweep goes up and back", &Ticks::Free("0.02 Hz", "5 Hz"));
         }
         MotionParam::Sync => {
             let s = p.sync.value();
-            slider(ui, at, 186., "Rate", "sync", &p.sync, s.label().into(), setter, "One sweep up and back per this length (T = triplet, . = dotted)");
-            let quick = [SyncParam::Quarter, SyncParam::Half, SyncParam::Bar, SyncParam::Bars2, SyncParam::Bars4];
-            if let Some(i) = choices(ui, at, 214., 34., &["1/4", "1/2", "1 BAR", "2", "4"], quick.iter().position(|&q| q == s), bold(13.5), 0., "syncq", &[]) {
-                set(setter, &p.sync, quick[i]);
-            }
+            head(ui, at, 24., 300., 162., "RATE", s.label());
+            // Every length gets a tick; the plain ones are named, triplets and dotted ones are short.
+            let names: Vec<Option<&str>> = SyncParam::ALL.iter().map(|s| match s {
+                SyncParam::Quarter => Some("1/4"),
+                SyncParam::Half => Some("1/2"),
+                SyncParam::Bar => Some("1"),
+                SyncParam::Bars2 => Some("2"),
+                SyncParam::Bars4 => Some("4"),
+                _ => None,
+            }).collect();
+            ruler(ui, at, 24., 300., 188., "sync", &p.sync, setter, "One sweep up and back per this length, in bars (short ticks: triplet and dotted)", &Ticks::Steps(&names));
         }
         MotionParam::Hits => {
-            slider(ui, at, 186., "Sens", "sens", &p.sens, format!("{}{:.1} dB", if p.sens.value() < -0.05 { "−" } else { "" }, p.sens.value().abs()), setter, "The level that pushes the sweep all the way: lower is more sensitive");
-            slider(ui, at, 222., "Glide", "glide", &p.glide, format!("{:.0} ms", p.glide.value()), setter, "How slowly the notches glide back down after a hit");
+            let sens = p.sens.value();
+            head(ui, at, 24., 141., 162., "SENS", &format!("{}{:.0} dB", if sens < -0.5 { "−" } else { "" }, sens.abs()));
+            ruler(ui, at, 24., 141., 188., "sens", &p.sens, setter, "The level that pushes the sweep all the way: lower is more sensitive", &Ticks::Free("−48", "0"));
+            head(ui, at, 183., 141., 162., "GLIDE", &format!("{:.0} ms", p.glide.value()));
+            ruler(ui, at, 183., 141., 188., "glide", &p.glide, setter, "How slowly the notches glide back down after a hit", &Ticks::Free("30 ms", "2 s"));
         }
     }
+    hair(ui, at, 224.);
 
-    // ---- // STAGES
-    spaced(ui, at.p(24., 270.), Align2::LEFT_CENTER, "// STAGES", wide(11.), INK, 2.2);
+    // ---- // STAGES: 4 | 8 | 12 and the Dual switch on one row
+    spaced(ui, at.p(24., 242.), Align2::LEFT_CENTER, "// STAGES", wide(11.), INK, 2.2);
     let st = StagesParam::ALL.iter().position(|&x| x == p.stages.value());
-    if let Some(i) = choices(ui, at, 284., 32., &["4", "8", "12"], st, bold(13.5), 0., "stages", &[
+    if let Some(i) = row(ui, at, 24., 256., 204., 30., &["4", "8", "12"], st, "stages", &[
         "4 stages: two notches, a gentle swirl",
         "8 stages: four notches (the ear test's)",
         "12 stages: six notches, deep",
@@ -407,31 +538,30 @@ fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, vi
         set(setter, &p.stages, StagesParam::ALL[i]);
     }
     let dual = p.dual.value();
-    if let Some(i) = choices(ui, at, 322., 32., &["SINGLE", "DUAL"], Some(dual as usize), wide(11.5), 0., "dual", &[
-        "Single: one chain of stages",
-        "Dual: a second chain, 2.3 times higher, mixed in: more notches, spread wider",
-    ]) {
-        set(setter, &p.dual, i == 1);
+    if switch(ui, at, 324., 271., "DUAL", dual, "dual", "Dual: a second chain, 2.3 times higher, mixed in: more notches, spread wider") {
+        set(setter, &p.dual, !dual);
     }
+    hair(ui, at, 302.);
 
-    // ---- /// ANALOG: three switches, each on or off
-    spaced(ui, at.p(24., 378.), Align2::LEFT_CENTER, "/// ANALOG", wide(11.), INK, 2.2);
-    let switches: [(&str, &BoolParam, &str); 3] = [
-        ("IRON", &p.iron, "Iron: an input transformer. The lows saturate softly and thicken"),
-        ("ROUND", &p.round, "Round: a softer, darker feedback loop, so the peaks are rounder"),
-        ("DARK TOP", &p.dark, "Dark top: the notches stop at 6 kHz and the air above stays dry"),
+    // ---- /// ANALOG: a tick box per switch, with what it does
+    spaced(ui, at.p(24., 320.), Align2::LEFT_CENTER, "/// ANALOG", wide(11.), INK, 2.2);
+    let switches: [(&str, &str, &BoolParam, &str); 3] = [
+        ("IRON", "soft low saturation", &p.iron, "Iron: an input transformer. The lows saturate softly and thicken"),
+        ("ROUND", "rounder, darker peaks", &p.round, "Round: a softer, darker feedback loop, so the peaks are rounder"),
+        ("DARK TOP", "air above 6 kHz stays dry", &p.dark, "Dark top: the notches stop at 6 kHz and the air above stays dry"),
     ];
-    for (i, (name, param, hint)) in switches.into_iter().enumerate() {
+    for (i, (name, what, param, hint)) in switches.into_iter().enumerate() {
         let on = param.value();
-        if choices(ui, at.shift(i as f32 * 102., 0.), 392., 32., &[name], on.then_some(0), wide(10.5), 0., name, &[hint]).is_some() {
+        if tick_row(ui, at, 343. + i as f32 * 25., name, what, on, hint) {
             set(setter, param, !on);
         }
     }
+    hair(ui, at, 412.);
 
-    // ---- //// SPACE
-    spaced(ui, at.p(24., 448.), Align2::LEFT_CENTER, "//// SPACE", wide(11.), INK, 2.2);
-    slider(ui, at, 474., "Space", "space", &p.space, pct(p.space.value()), setter, "Close reflections on the phased sound only, so it sits behind the dry. 0%: none");
-    slider(ui, at, 506., "Orbit", "orbit", &p.orbit, pct(p.orbit.value()), setter, "The phased sound leans slowly left, then right. 0%: none");
+    // ---- //// SPACE: two knobs, as on the band
+    spaced(ui, at.p(24., 430.), Align2::LEFT_CENTER, "//// SPACE", wide(11.), INK, 2.2);
+    knob(ui, at, 24., 478., "SPACE", "space", &p.space, pct(p.space.value()), setter, false, "Close reflections on the phased sound only, so it sits behind the dry. 0%: none");
+    knob(ui, at, 184., 478., "ORBIT", "orbit", &p.orbit, pct(p.orbit.value()), setter, false, "The phased sound leans slowly left, then right. 0%: none");
 
     // ---- knob band
     painter.rect_filled(at.r(0., BAND_TOP, LAYOUT_W, BOTTOM - BAND_TOP), 0, LIME_DN);

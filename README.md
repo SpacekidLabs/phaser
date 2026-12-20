@@ -6,14 +6,14 @@ SpaceKidLabs' own phaser. It's a clean chain of allpass stages (4, 8 or 12, or t
 
 - **Motion**:
   - **Free**: the sweep follows an LFO at **Rate**.
-  - **Sync**: one sweep up and back per 2 bars, or per the length you pick. Lengths run from 1/4 to 4 bars, with triplet (T) and dotted (.) values on the Rate slider and quick buttons for 1/4, 1/2, 1 bar, 2 and 4 bars. While the host plays, the sweep is locked to its bars; while it's stopped, the sweep runs at the host tempo.
+  - **Sync**: one sweep up and back per 2 bars, or per the length you pick. Lengths run from 1/4 to 4 bars, with triplet (T) and dotted (.) values. Rate is a ruler with a tick for every length; the plain ones (1/4, 1/2, 1, 2, 4 bars) are named, triplets and dotted ones are the short ticks. Drag along it or click a tick. While the host plays, the sweep is locked to its bars; while it's stopped, the sweep runs at the host tempo.
   - **Hits**: loud hits push the notches up, then they glide back down. **Sens** is the level that pushes the sweep all the way. **Glide** sets how slowly the notches come back down.
 - **Stages**: **4** gives two notches, **8** gives four (the ear test's setting) and **12** gives six. **Dual** adds a second chain of the same size, 2.3 times higher, and mixes the two.
 - **Depth** sets how far the sweep goes, up to six octaves. At the default 76 % around 725 Hz, it runs from 150 Hz to 3.5 kHz, as in the ear test.
 - **Centre** is the middle of the sweep.
 - **Feedback** sharpens the peaks between the notches.
 - **Drift**: each stage wanders a little on its own, so the notches never move quite in step. At 50 % each stage moves up to ±12 %, the setting starred in the ear test; at 100 % it's ±24 %.
-- **Analog** has three switches (0.0.2):
+- **Analog** has three switches (0.0.2), shown as tick boxes with a few words on what each does:
   - **Iron**: an input transformer. The lows under 180 Hz saturate softly and thicken.
   - **Round**: a softer, darker feedback loop, so the peaks are rounder.
   - **Dark top**: the notches stop at 6 kHz and the air above stays dry.
@@ -23,6 +23,8 @@ SpaceKidLabs' own phaser. It's a clean chain of allpass stages (4, 8 or 12, or t
 - **Mix**: at 50 % you hear the dry sound and the phased sound equally, the classic phaser. At 100 % you hear only the phased sound. **Out** sets the output level.
 
 The output is trimmed by the mix's power, so it stays about as loud as the dry sound at any Feedback, Stages or Dual setting. On the ear-test clip, every preset is within 2 dB of dry.
+
+The **left column** (0.0.3, layout A "Ruler" from NAPKIN round 3) has one control per job: Motion, then its rulers (Rate, or Sens and Glide side by side in Hits), Stages with the Dual switch on the same row, the Analog tick boxes, and Space and Orbit as knobs like the band's.
 
 **Waves** (0.0.3) shows the phaser's response as ridges in depth: the front ridge is now, and each one behind is a moment further back, up to 2.4 seconds. Across is frequency on a log scale, up is level, so the valleys are the notches. It's worked out from each moment's own stage frequencies, drift included. The left side is the solid line; the right side is dashed on every third ridge. The ridge a host bar starts on is drawn heavier, the ticks under the front ridge are the stages now, and in Hits mode the input's envelope runs under the mode tag. It only moves while sound comes in or rings out (0.4 s after the last sound above −100 dBFS); in silence it holds still.
 
