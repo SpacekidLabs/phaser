@@ -161,6 +161,10 @@ pub struct PhaserParams {
     pub round: BoolParam,
     #[id = "dark"]
     pub dark: BoolParam,
+    /// The host's bypass too: the dry sound (the phaser keeps running behind it, so it comes
+    /// back mid-sweep).
+    #[id = "bypass"]
+    pub bypass: BoolParam,
     /// The last preset picked, shown in the editor.
     #[persist = "preset"]
     pub preset: Arc<RwLock<String>>,
@@ -224,6 +228,7 @@ impl Default for PhaserParams {
             iron: BoolParam::new("Iron", true),
             round: BoolParam::new("Round", true),
             dark: BoolParam::new("Dark Top", true),
+            bypass: BoolParam::new("Bypass", false).make_bypass(),
             preset: Arc::new(RwLock::new("Two Bar Drift".into())),
             editor_state: EguiState::from_size(editor::WIDTH as u32, editor::HEIGHT as u32),
         }
@@ -316,6 +321,9 @@ pub struct Phaser {
     channels: usize,
     sample_rate: f32,
     count: u64,
+    /// How far bypass has faded in (0..1), and the step per sample (20 ms).
+    bypassed: f32,
+    fade: f32,
     #[cfg(feature = "demo")]
     demo_t: u64,
 }
@@ -329,6 +337,8 @@ impl Default for Phaser {
             channels: 2,
             sample_rate: 48_000.,
             count: 0,
+            bypassed: 0.,
+            fade: 1. / (0.02 * 48_000.),
             #[cfg(feature = "demo")]
             demo_t: 0,
         }
@@ -392,6 +402,8 @@ impl Plugin for Phaser {
         self.engine = Engine::new(buffer_config.sample_rate);
         self.engine.settle(&self.controls());
         self.shared.sample_rate.store(buffer_config.sample_rate.to_bits(), Relaxed);
+        self.fade = 1. / (0.02 * buffer_config.sample_rate);
+        self.bypassed = if self.params.bypass.value() { 1. } else { 0. };
         true
     }
 
@@ -406,6 +418,7 @@ impl Plugin for Phaser {
         let start = if tr.playing { tr.pos_beats() } else { None };
         let per_sample = tempo as f64 / 60. / self.sample_rate as f64;
         self.shared.tempo.store(tempo.to_bits(), Relaxed);
+        let bypass = if self.params.bypass.value() { 1. } else { 0. };
         for (k, mut frame) in buffer.iter_samples().enumerate() {
             let c = self.controls();
             let t = Transport { tempo, beat: start.map(|b| b + k as f64 * per_sample) };
@@ -428,7 +441,12 @@ impl Plugin for Phaser {
                 v += 0.5 * h * (-beat * 30.).exp();
                 x = [v, v];
             }
-            let y = self.engine.process(x, n, &c, &t);
+            let wet = self.engine.process(x, n, &c, &t);
+            // Bypass fades over 20 ms to the dry sound (no latency, so the input is in time).
+            self.bypassed += (bypass - self.bypassed).clamp(-self.fade, self.fade);
+            let b = self.bypassed;
+            let dry = if n == 1 { [x[0], x[0]] } else { x };
+            let y = [wet[0] * (1. - b) + dry[0] * b, wet[1] * (1. - b) + dry[1] * b];
             for (i, s) in frame.iter_mut().enumerate().take(2) {
                 *s = y[i];
             }

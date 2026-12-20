@@ -1,14 +1,14 @@
-//! PHASER's window, from NAPKIN "PHASER · mockups" (sketch-1797428604) round 1: layout 1
-//! Notch map in Lime, in the ODD DIODE family look (FLANGER's layout: ink bar, black knobs,
+//! PHASER's window, from NAPKIN "PHASER · mockups" (sketch-1797428604): round 1 layout 1 in
+//! Lime, round 2 (0.0.3) the Waves visualiser, the logo beside the title and a BYPASS button, in the ODD DIODE family look (FLANGER's layout: ink bar, black knobs,
 //! chamfered grid frames, Archivo Expanded + Inter 800).
 //!
 //! Left: MOTION (FREE / SYNC / HITS tabs, then that motion's controls), STAGES (4 / 8 / 12,
 //! SINGLE / DUAL), ANALOG (IRON, ROUND, DARK TOP on/off) and SPACE (Space, Orbit) — the last two
-//! sections are 0.0.2's, from ear test round 4. Right: the notch map, the last few seconds of the phaser's response across
-//! time, worked out from each moment's own (drifting) stage frequencies, left side over right
-//! side, notches in ink, with the host's bars (and the hits in HITS). Bottom band: Depth, Centre,
-//! Feedback, Drift, Cross, Mix, Out. Header: title, the host tempo, ‹ preset → on an underline,
-//! Save, Random.
+//! sections are 0.0.2's, from ear test round 4. Right: Waves, the phaser's response as ridges in
+//! depth (now in front, the last 2.4 seconds stacked behind), worked out from each moment's own
+//! (drifting) stage frequencies; left side solid, right side dashed; host bars mark their ridge. Bottom band: Depth, Centre,
+//! Feedback, Drift, Cross, Mix, Out. Header: title + SpaceKidLabs logo, the host tempo, ‹ preset →
+//! on an underline, Save, Random, BYPASS.
 //!
 //! Laid out at 1200 × 640 points and zoomed to the window.
 
@@ -51,17 +51,18 @@ const RING: Color32 = Color32::from_rgb(0x9d, 0xaf, 0x48);
 const HEAD: f32 = 64.;
 const BAND_TOP: f32 = 532.;
 const BOTTOM: f32 = 640.;
-/// The notch map's frame.
+/// The visualiser's frame.
 const MAP: [f32; 4] = [340., 78., 846., 440.];
-/// Space above and below the two halves, and between them.
-const MAP_PAD: f32 = 30.;
-const MAP_GAP: f32 = 14.;
-/// History points per map column: the map shows TEX_W × COL_POINTS points (4.5 s at 48 kHz).
-const COL_POINTS: u64 = 4;
-/// Texture size per half (half the frame's points).
-const TEX_W: usize = 423;
-const TEX_H: usize = 92;
-const TEX_GAP: usize = 7;
+/// Waves: how many ridges, points per ridge, and how far back the last ridge is (seconds).
+const RIDGES: usize = 46;
+const RIDGE_PTS: usize = 200;
+const SPAN_S: f32 = 2.4;
+/// Waves' depth: how far up and in the last ridge sits, and the front ridge's height.
+const DEPTH: f32 = 250.;
+const SKEW: f32 = 110.;
+const AMP: f32 = 110.;
+/// The BYPASS button's left edge in the top bar.
+const BYPASS_X: f32 = 1080.;
 const F0: f32 = 40.;
 const F1: f32 = 18_000.;
 
@@ -78,13 +79,10 @@ struct View {
     l: Vec<f32>,
     r: Vec<f32>,
     env: Box<[f32; MOTION]>,
-    map: Option<TextureHandle>,
-    pixels: Vec<Color32>,
-    /// Each column's alphas (both halves), kept by the history point it was drawn from, so a
-    /// frame only works out the columns that are new.
-    cols: Vec<[u8; 2 * TEX_H]>,
-    col_of: Vec<u64>,
-    /// The Feedback, stages, Dual, sample rate and Dark Top the columns were drawn with.
+    /// Each ridge's levels (0..1, L then R), kept by the history point it was drawn from, so a
+    /// frame only works out the ridges that are new (the front one is always live).
+    ridges: Vec<(u64, Box<[[f32; RIDGE_PTS]; 2]>)>,
+    /// The Feedback, stages, Dual, sample rate and Dark Top the ridges were drawn with.
     drawn_with: (u32, usize, bool, u32, bool),
     library: Library,
     popup: Popup,
@@ -99,10 +97,7 @@ pub fn create(p: Arc<PhaserParams>, shared: Arc<Shared>) -> Option<Box<dyn Edito
         l: vec![725.; MOTION * FC],
         r: vec![725.; MOTION * FC],
         env: Box::new([0.; MOTION]),
-        map: None,
-        pixels: vec![Color32::TRANSPARENT; TEX_W * (2 * TEX_H + TEX_GAP)],
-        cols: vec![[0; 2 * TEX_H]; TEX_W],
-        col_of: vec![u64::MAX; TEX_W],
+        ridges: (0..RIDGES + 4).map(|_| (u64::MAX, Box::new([[0.; RIDGE_PTS]; 2]))).collect(),
         drawn_with: (u32::MAX, 0, false, 0, false),
         library: Library::user(),
         popup: Popup::None,
@@ -362,7 +357,7 @@ fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, vi
     let painter = ui.painter().clone();
     painter.rect_filled(at.r(0., HEAD, LAYOUT_W, BAND_TOP - HEAD), 0, LIME);
 
-    notch_map(ui, at, p, shared, view);
+    waves(ui, at, p, shared, view);
 
     // ---- / MOTION
     spaced(ui, at.p(24., 96.), Align2::LEFT_CENTER, "/ MOTION", wide(11.), INK, 2.2);
@@ -449,6 +444,11 @@ fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, vi
     knob(ui, at, xs[5], mid, "MIX", "mix", &p.mix, pct(p.mix.value()), setter, false, "50%: the dry sound and the phased sound equally (the classic phaser). 100%: only the phased sound");
     knob(ui, at, xs[6], mid, "OUT", "out", &p.output, format!("{}{:.1} dB", if out_db < -0.05 { "−" } else if out_db > 0.05 { "+" } else { "" }, out_db.abs()), setter, false, "Output level");
 
+    if p.bypass.value() {
+        // Bypassed: everything below the header steps back.
+        painter.rect_filled(at.r(0., HEAD, LAYOUT_W, BOTTOM - HEAD), 0, BG.gamma_multiply(0.55));
+    }
+
     // ---- header (last, so its menu sits on top)
     painter.rect_filled(at.r(0., 0., LAYOUT_W, HEAD), 0, LIME);
     painter.rect_filled(at.r(0., HEAD - 3., LAYOUT_W, 3.), 0, INK);
@@ -490,18 +490,11 @@ fn knob<P: Param>(ui: &mut Ui, at: At, x: f32, mid: f32, label: &str, id: &str, 
     ui.painter().text(at.p(x + 56., mid + 9.), Align2::LEFT_CENTER, value, bold(17.), INK);
 }
 
-/// A label on the map with a patch of sheet behind it, so it reads over the ink.
-fn map_text(ui: &Ui, pos: Pos2, align: Align2, text: &str, font: FontId) {
-    let g = ui.painter().layout_no_wrap(text.to_string(), font, INK);
-    let r = align.anchor_size(pos, g.size());
-    ui.painter().rect_filled(r.expand2(vec2(3., 1.)), 0, LIME);
-    ui.painter().galley(r.min, g, INK);
-}
-
-/// The notch map: across, the last few seconds; up, frequency (log); left side on top, right side
-/// below. Each moment's response, worked out from that moment's own stage frequencies (drift
-/// and all) as the engine mixes it at Mix 50 %: dark where it cuts. The highest octaves fade.
-fn notch_map(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View) {
+/// Waves: the phaser's response (as the engine mixes it at Mix 50 %) as ridges in depth. The
+/// front ridge is now; each one behind is a moment further back, up to SPAN_S. Across is
+/// frequency (log), up is level: the valleys are the notches. Left side solid, right side dashed
+/// (on every third ridge, so it stays readable). The ridge a host bar starts on is drawn heavier.
+fn waves(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View) {
     let written = shared.read(&mut view.l, &mut view.r, &mut view.env);
     let frame = at.r(MAP[0], MAP[1], MAP[2], MAP[3]);
     let c = 22.;
@@ -522,119 +515,132 @@ fn notch_map(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut 
         gy += 32.;
     }
 
-    // the map
     let sr = f32::from_bits(shared.sample_rate.load(Relaxed)).max(8_000.);
-    let shown = TEX_W * COL_POINTS as usize;
     let g = p.feedback.value() / 100.;
     let n = p.stages.value().count();
     let dual = p.dual.value();
-    let fade = |f: f32| (1. - (f / 4_000.).ln() / 4.5f32.ln()).clamp(0.15, 1.);
-    let rows: Vec<(f32, f32)> = (0..TEX_H).map(|y| {
-        let f = F0 * (F1 / F0).powf(1. - (y as f32 + 0.5) / TEX_H as f32);
-        (f, fade(f))
-    }).collect();
-    let tex_rows = 2 * TEX_H + TEX_GAP;
     let dark = p.dark.value();
     let with = (g.to_bits(), n, dual, sr.to_bits(), dark);
     if view.drawn_with != with {
         view.drawn_with = with;
-        view.col_of.fill(u64::MAX);
-    }
-    // Column k shows history point `newest − (TEX_W − 1 − k) × COL_POINTS`, on a grid that stays
-    // put as points arrive.
-    let newest = written.saturating_sub(1) / COL_POINTS * COL_POINTS;
-    let oldest_kept = written.saturating_sub(MOTION as u64);
-    for k in 0..TEX_W {
-        let back = (TEX_W - 1 - k) as u64 * COL_POINTS;
-        let slot = k;
-        let Some(abs) = newest.checked_sub(back) else {
-            view.cols[slot] = [0; 2 * TEX_H];
-            continue;
-        };
-        let ring = (abs / COL_POINTS) as usize % TEX_W;
-        if view.col_of[ring] != abs {
-            view.col_of[ring] = abs;
-            let mut alphas = [0u8; 2 * TEX_H];
-            if abs >= oldest_kept && abs < written {
-                let i = ((abs - oldest_kept) as usize + (MOTION - (written - oldest_kept) as usize)).min(MOTION - 1);
-                for (side, hist) in [&view.l, &view.r].into_iter().enumerate() {
-                    let fc = &hist[i * FC..(i + 1) * FC];
-                    for (y, &(f, fd)) in rows.iter().enumerate() {
-                        let m = response(f, fc, n, dual, g, 1., 1., sr, dark);
-                        let db = 20. * (m + 1e-6).log10();
-                        let cut = (-db / 22.).clamp(0., 1.).powf(1.4);
-                        alphas[side * TEX_H + y] = ((cut * 0.95 * fd) * 255.) as u8;
-                    }
-                }
-            }
-            view.cols[ring] = alphas;
-        }
-        let alphas = &view.cols[ring];
-        for side in 0..2 {
-            let y0 = side * (TEX_H + TEX_GAP);
-            for y in 0..TEX_H {
-                view.pixels[(y0 + y) * TEX_W + k] = Color32::from_rgba_unmultiplied(0x16, 0x17, 0x19, alphas[side * TEX_H + y]);
-            }
+        for r in view.ridges.iter_mut() {
+            r.0 = u64::MAX;
         }
     }
-    let image = ColorImage { size: [TEX_W, tex_rows], pixels: view.pixels.clone() };
-    match &mut view.map {
-        Some(t) => t.set(image, TextureOptions::LINEAR),
-        None => view.map = Some(ui.ctx().load_texture("notch-map", image, TextureOptions::LINEAR)),
-    }
-    let inner = Rect::from_min_max(pos2(frame.left() + 1.5, frame.top() + MAP_PAD), pos2(frame.right() - 1.5, frame.bottom() - MAP_PAD));
-    if let Some(t) = &view.map {
-        ui.painter().image(t.id(), inner, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
-    }
-    let hh = (inner.height() - MAP_GAP) / 2.;
-    let halves = [Rect::from_min_size(inner.min, vec2(inner.width(), hh)), Rect::from_min_size(pos2(inner.left(), inner.top() + hh + MAP_GAP), vec2(inner.width(), hh))];
-    let split = inner.top() + hh + MAP_GAP / 2.;
-    ui.painter().line_segment([pos2(frame.left(), split), pos2(frame.right(), split)], Stroke::new(1.5, INK));
+    let freqs: [f32; RIDGE_PTS] = std::array::from_fn(|i| F0 * (F1 / F0).powf(i as f32 / (RIDGE_PTS - 1) as f32));
+    let level = |fc: &[f32], out: &mut [f32; RIDGE_PTS]| {
+        for (o, &f) in out.iter_mut().zip(freqs.iter()) {
+            let db = 20. * (response(f, fc, n, dual, g, 1., 1., sr, dark) + 1e-6).log10();
+            *o = ((db + 36.) / 42.).clamp(0., 1.);
+        }
+    };
 
-    // the host's beats and bars
+    // Which history point each ridge shows: the front one the newest; the others on a grid of
+    // `stride` points that stays put as points arrive, so they can be kept.
+    let newest = written.saturating_sub(1);
+    let stride = ((SPAN_S * sr / MOTION_STEP as f32) / (RIDGES - 1) as f32).round().max(1.) as u64;
+    let snap = newest / stride * stride;
+    let index = |abs: u64| -> Option<usize> {
+        let back = newest.checked_sub(abs)?;
+        (abs < written && back < MOTION as u64).then(|| MOTION - 1 - back as usize)
+    };
+    let mut front = [[0f32; RIDGE_PTS]; 2];
+    if let Some(i) = index(newest) {
+        level(&view.l[i * FC..(i + 1) * FC], &mut front[0]);
+        level(&view.r[i * FC..(i + 1) * FC], &mut front[1]);
+    }
+    let slots = view.ridges.len() as u64;
+    let mut shown: Vec<Option<(u64, usize)>> = vec![None; RIDGES];
+    for (j, s) in shown.iter_mut().enumerate().skip(1) {
+        let Some(abs) = snap.checked_sub((j as u64 - 1) * stride).filter(|&a| a != newest || j > 1) else { continue };
+        let Some(i) = index(abs) else { continue };
+        let slot = ((abs / stride) % slots) as usize;
+        if view.ridges[slot].0 != abs {
+            let mut lv = [[0f32; RIDGE_PTS]; 2];
+            level(&view.l[i * FC..(i + 1) * FC], &mut lv[0]);
+            level(&view.r[i * FC..(i + 1) * FC], &mut lv[1]);
+            view.ridges[slot] = (abs, Box::new(lv));
+        }
+        *s = Some((abs, slot));
+    }
+
+    // The host's bars: the ridge each bar starts on.
     let beat_now = f64::from_bits(shared.beat.load(Relaxed));
     let tempo = f32::from_bits(shared.tempo.load(Relaxed));
-    let secs = shown as f32 * MOTION_STEP as f32 / sr;
-    if beat_now.is_finite() {
-        let beat_old = beat_now - (secs * tempo / 60.) as f64;
-        let x_of = |b: f64| inner.left() + ((b - beat_old) / (beat_now - beat_old)) as f32 * inner.width();
-        let mut b = beat_old.ceil();
-        while b <= beat_now {
-            let x = x_of(b);
-            let bar = (b as i64).rem_euclid(4) == 0;
-            if bar {
-                ui.painter().line_segment([pos2(x, inner.top() - 4.), pos2(x, inner.bottom() + 4.)], Stroke::new(1.2, mix(LIME, INK, 0.75)));
-                if x + 60. < frame.right() {
-                    spaced(ui, pos2(x + 6., frame.bottom() - 12.), Align2::LEFT_CENTER, &format!("BAR {}", (b / 4.).floor() as i64 + 1), wide(9.), INK, 1.8);
-                }
-            } else {
-                ui.painter().add(Shape::dashed_line(&[pos2(x, inner.top()), pos2(x, inner.bottom())], Stroke::new(1., mix(LIME, INK, 0.35)), 2., 4.));
+    let beat_of = |abs: u64| beat_now - ((newest - abs.min(newest)) as f64 * MOTION_STEP as f64 / sr as f64) * tempo as f64 / 60.;
+
+    let x0 = frame.left() + 40.;
+    let x1 = frame.right() - 40.;
+    let base = frame.bottom() - 46.;
+    let painter = ui.painter().clone();
+    for j in (0..RIDGES).rev() {
+        let (lv, abs): (&[[f32; RIDGE_PTS]; 2], u64) = if j == 0 {
+            (&front, newest)
+        } else {
+            match shown[j] {
+                Some((abs, slot)) => (&view.ridges[slot].1, abs),
+                None => continue,
             }
-            b += 1.;
+        };
+        let q = j as f32 / (RIDGES - 1) as f32;
+        let yb = base - q * DEPTH;
+        let (xa, xb) = (x0 + q * SKEW * 0.5, x1 - q * SKEW * 0.5);
+        let amp = AMP * (1. - q * 0.45);
+        let pts = |side: usize| -> Vec<Pos2> { (0..RIDGE_PTS).map(|i| pos2(xa + i as f32 / (RIDGE_PTS - 1) as f32 * (xb - xa), yb - lv[side][i] * amp)).collect() };
+        let l = pts(0);
+        // The sheet under the ridge, so it hides the ones behind.
+        let mut mesh = Mesh::default();
+        for (i, pt) in l.iter().enumerate() {
+            mesh.colored_vertex(*pt, LIME);
+            mesh.colored_vertex(pos2(pt.x, yb + 4.), LIME);
+            if i > 0 {
+                let k = (2 * i) as u32;
+                mesh.add_triangle(k - 2, k - 1, k);
+                mesh.add_triangle(k - 1, k + 1, k);
+            }
+        }
+        painter.add(Shape::mesh(mesh));
+        let bar = j > 0 && beat_now.is_finite() && {
+            let older = abs.saturating_sub(stride);
+            (beat_of(abs) / 4.).floor() != (beat_of(older) / 4.).floor()
+        };
+        let op = 0.25 + 0.75 * (1. - q);
+        let lw = if j == 0 { 3. } else if bar { 2.2 } else { 1.3 * (1. - q * 0.4) };
+        painter.add(Shape::line(l.clone(), Stroke::new(lw, INK.gamma_multiply(if bar { 1. } else { op }))));
+        if j % 3 == 0 {
+            painter.extend(Shape::dashed_line(&pts(1), Stroke::new(if j == 0 { 1.6 } else { 0.8 }, INK.gamma_multiply(op * 0.55)), 3., 3.));
         }
     }
 
-    // HITS: the envelope under the right half
+    // HITS: the input's envelope over the last SPAN_S, under the tag, newest at the right.
     if p.motion.value() == MotionParam::Hits {
-        let base = inner.bottom() + 17.;
-        let pts: Vec<Pos2> = (0..TEX_W).map(|col| {
-            let i = MOTION - shown + col * shown / TEX_W;
-            pos2(inner.left() + (col as f32 + 0.5) / TEX_W as f32 * inner.width(), base - view.env[i] * 14.)
+        let fl = frame.top() + 46.;
+        let back = (SPAN_S * sr / MOTION_STEP as f32) as usize;
+        let w = 160.;
+        let pts: Vec<Pos2> = (0..=back).map(|k| {
+            let i = MOTION - 1 - back + k;
+            pos2(frame.right() - 26. - w + k as f32 / back as f32 * w, fl - view.env[i] * 12.)
         }).collect();
-        for w in pts.windows(2) {
-            let quad = vec![w[0], w[1], pos2(w[1].x, base), pos2(w[0].x, base)];
-            ui.painter().add(Shape::convex_polygon(quad, INK, Stroke::NONE));
+        for s in pts.windows(2) {
+            painter.add(Shape::convex_polygon(vec![s[0], s[1], pos2(s[1].x, fl), pos2(s[0].x, fl)], INK_DIM, Stroke::NONE));
+        }
+        painter.line_segment([pos2(frame.right() - 26. - w, fl), pos2(frame.right() - 26., fl)], Stroke::new(1., INK));
+        spaced(ui, pos2(frame.right() - 32. - w, fl - 5.), Align2::RIGHT_CENTER, "HITS", bold(9.), INK_DIM, 1.);
+    }
+
+    // frequency under the front ridge, and its stages' ticks
+    for f in [100f32, 1_000., 10_000.] {
+        let x = x0 + (f / F0).ln() / (F1 / F0).ln() * (x1 - x0);
+        ui.painter().text(pos2(x, base + 24.), Align2::CENTER_CENTER, ["100", "1k", "10k"][(f > 150.) as usize + (f > 1500.) as usize], bold(11.), INK);
+    }
+    if let Some(i) = index(newest) {
+        let fc = &view.l[i * FC..(i + 1) * FC];
+        for &f in &fc[..if dual { 2 * n } else { n }] {
+            let x = x0 + (f.clamp(F0, F1) / F0).ln() / (F1 / F0).ln() * (x1 - x0);
+            ui.painter().line_segment([pos2(x, base + 5.), pos2(x, base + 12.)], Stroke::new(2., INK));
         }
     }
 
-    // labels
-    for (k, h) in halves.iter().enumerate() {
-        map_text(ui, h.left_top() + vec2(14., 10.), Align2::LEFT_TOP, if k == 0 { "L" } else { "R" }, wide(11.));
-        for f in [100f32, 1_000., 10_000.] {
-            let y = h.bottom() - (f / F0).ln() / (F1 / F0).ln() * h.height();
-            map_text(ui, pos2(h.right() - 10., y), Align2::RIGHT_CENTER, if f >= 1000. { &["1k", "10k"][(f > 1500.) as usize] } else { "100" }, bold(11.));
-        }
-    }
     let tag = match p.motion.value() {
         MotionParam::Free => format!("FREE · {:.2} HZ", p.rate.value()),
         MotionParam::Sync => format!("SYNC · {} · {:.0} BPM", p.sync.value().label(), tempo),
@@ -649,6 +655,7 @@ fn notch_map(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut 
     };
     let now = format!("L {}  ·  R {}", hz(mid_of(&view.l)).to_uppercase(), hz(mid_of(&view.r)).to_uppercase());
     spaced(ui, pos2(frame.left() + 34., frame.top() + 15.), Align2::LEFT_CENTER, &now, bold(10.5), INK_DIM, 1.2);
+    spaced(ui, pos2(frame.left() + 34., frame.top() + 33.), Align2::LEFT_CENTER, "NOW IN FRONT  ·  R DASHED  ·  BARS HEAVIER", bold(9.), INK_DIM, 1.);
 
     cham_stroke(ui, frame, c, Stroke::new(1.5, INK));
 }
@@ -668,6 +675,29 @@ fn icon_button(ui: &Ui, rect: Rect, id: &str) -> (Response, Color32) {
     (r, if hot { LIME } else { INK })
 }
 
+/// BYPASS: a chamfered box; filled ink while bypassed (as ODD DIODE).
+fn bypass(ui: &Ui, at: At, setter: &ParamSetter, p: &PhaserParams) {
+    let on = p.bypass.value();
+    let b = at.r(BYPASS_X, 12., 96., 36.);
+    let r = ui.interact(b, Id::new("bypass"), Sense::click());
+    let hot = r.hovered();
+    if hot {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if on {
+        cham_fill(ui, b, 8., INK);
+    } else if hot {
+        cham_fill(ui, b, 8., mix(LIME, INK, 0.15));
+        cham_stroke(ui, b, 8., Stroke::new(1.5, INK));
+    } else {
+        cham_stroke(ui, b, 8., Stroke::new(1.5, INK));
+    }
+    spaced(ui, b.center(), Align2::CENTER_CENTER, "BYPASS", bold(12.), if on { LIME } else { INK }, 1.4);
+    if r.on_hover_text(if on { "Bypassed: click to hear PHASER again" } else { "Bypass: hear the dry sound" }).clicked() {
+        set(setter, &p.bypass, !on);
+    }
+}
+
 fn floppy(ui: &Ui, c: Pos2, ink: Color32) {
     let s = Stroke::new(1.6, ink);
     let p = |x: f32, y: f32| c + vec2(x, y);
@@ -682,11 +712,15 @@ fn die(ui: &Ui, c: Pos2, ink: Color32) {
 }
 
 fn header(ui: &mut Ui, at: At, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, view: &mut View) {
-    ui.painter().text(at.p(24., HEAD / 2.), Align2::LEFT_CENTER, "PHASER.", wide(30.), INK);
+    let title = ui.painter().text(at.p(24., HEAD / 2.), Align2::LEFT_CENTER, "PHASER.", wide(30.), INK);
+    // A hairline, then the SpaceKidLabs logo in ink, as in ODD DIODE, GENDY, FAX, ALIAS and BIRD (logo pick A).
+    let (cy, rule) = (HEAD / 2., title.max.x + 12.);
+    ui.painter().line_segment([pos2(rule, at.p(0., cy - 14.).y), pos2(rule, at.p(0., cy + 14.).y)], Stroke::new(1., INK.gamma_multiply(0.45)));
+    spacekidlabs(ui, pos2(rule + 11., at.p(0., cy).y), 0.38, INK);
 
     // The host tempo: what SYNC follows.
     let tempo = f32::from_bits(shared.tempo.load(Relaxed));
-    let r = spaced(ui, at.p(548., HEAD / 2. - 3.), Align2::LEFT_CENTER, "HOST", bold(12.), INK_SOFT, 1.4);
+    let r = spaced(ui, at.p(538., HEAD / 2. - 3.), Align2::LEFT_CENTER, "HOST", bold(12.), INK_SOFT, 1.4);
     let r2 = spaced(ui, pos2(r.right() + 14., r.center().y), Align2::LEFT_CENTER, &format!("{tempo:.0} BPM"), bold(12.), INK, 1.4);
     ui.painter().rect_filled(Rect::from_min_size(pos2(r2.left(), r2.bottom() + 3.), vec2(r2.width(), 3.)), 0, INK);
 
@@ -696,7 +730,7 @@ fn header(ui: &mut Ui, at: At, setter: &ParamSetter, p: &PhaserParams, shared: &
     let shown = if clean.is_empty() { "(NO PRESET)".to_string() } else if dirty { format!("{} *", clean.to_uppercase()) } else { clean.to_uppercase() };
 
     // ‹ PRESET → on a thick underline.
-    let box_r = at.r(695., 12., 260., 34.);
+    let box_r = at.r(686., 12., 260., 34.);
     ui.painter().rect_filled(Rect::from_min_size(box_r.left_bottom(), vec2(box_r.width(), 3.)), 0, INK);
     let prev = ui.interact(Rect::from_min_size(box_r.min, vec2(34., box_r.height())), Id::new("prev"), Sense::click());
     let next = ui.interact(Rect::from_min_size(box_r.right_top() - vec2(34., 0.), vec2(34., box_r.height())), Id::new("next"), Sense::click());
@@ -732,19 +766,19 @@ fn header(ui: &mut Ui, at: At, setter: &ParamSetter, p: &PhaserParams, shared: &
         view.library.refresh();
         view.popup = if matches!(view.popup, Popup::Menu) { Popup::None } else { Popup::Menu };
     }
-    let save = at.r(971., 12., 36., 36.);
+    let save = at.r(964., 12., 36., 36.);
     let (r, ink) = icon_button(ui, save, "save");
     if r.on_hover_text("Save preset").clicked() {
         view.popup = Popup::Save(if FACTORY.iter().any(|q| q.name == clean) { String::new() } else { clean.clone() });
     }
     floppy(ui, save.center(), ink);
-    let dice = at.r(1023., 12., 36., 36.);
+    let dice = at.r(1016., 12., 36., 36.);
     let (r, ink) = icon_button(ui, dice, "random");
     if r.on_hover_text("Random: new motion, sweep, feedback, stages, drift, cross, analog and space (Mix and Out stay)").clicked() {
         random(setter, p, view);
     }
     die(ui, dice.center(), ink);
-    spacekidlabs(ui, at.p(1078., HEAD / 2.), 0.4, INK);
+    bypass(ui, at, setter, p);
 
     let ctx = ui.ctx().clone();
     match &mut view.popup {

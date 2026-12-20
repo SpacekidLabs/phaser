@@ -24,7 +24,9 @@ SpaceKidLabs' own phaser. It's a clean chain of allpass stages (4, 8 or 12, or t
 
 The output is trimmed by the mix's power, so it stays about as loud as the dry sound at any Feedback, Stages or Dual setting. On the ear-test clip, every preset is within 2 dB of dry.
 
-**The notch map** shows the last 4.5 seconds of the phaser's response across time, with frequency up the side on a log scale. The left side is on top and the right side below. It's worked out from each moment's own stage frequencies, drift included. Ink marks where the response cuts. The host's beats and bars are drawn over it, and in Hits mode the input's envelope runs along the bottom.
+**Waves** (0.0.3) shows the phaser's response as ridges in depth: the front ridge is now, and each one behind is a moment further back, up to 2.4 seconds. Across is frequency on a log scale, up is level, so the valleys are the notches. It's worked out from each moment's own stage frequencies, drift included. The left side is the solid line; the right side is dashed on every third ridge. The ridge a host bar starts on is drawn heavier, the ticks under the front ridge are the stages now, and in Hits mode the input's envelope runs under the mode tag.
+
+**Bypass** (0.0.3) is in the top bar and is also the host's bypass. It fades to the dry sound over 20 ms; the phaser keeps running behind it, so it comes back mid-sweep.
 
 Each stage is a first-order allpass in trapezoidal form. Feedback comes from the last stage and is solved within the same sample (zero-delay), so the peaks stay in tune all the way up. With Round and Iron off there's no filter and no saturation anywhere. Nothing adds noise, so silence in, silence out. Each stage sits at its own fixed ratio of the sweep (0.62 to 1.55, like real parts), times a slow, smooth random wander. There is no latency.
 
@@ -36,7 +38,7 @@ The sound was picked by ear in four rounds (NAPKIN "PHASER · signature"):
 
 0.0.2 builds round 4's five stars as controls. Through the plugin, each one alone is within 0.3 to 0.7 dB (per-side 1/3-octave spectrogram) of the clip that was starred. The default preset, "Two Bar Drift", has all five on. "Clean Drift" is 0.0.1's sound, with all five off; it matches the CLEAN render to within 0.4 dB, where two neighbouring ear-test takes differ by 1.7 dB.
 
-The window was picked in NAPKIN "PHASER · mockups": layout 1, Notch map, in Lime. It uses the ODD DIODE family look.
+The window was picked in NAPKIN "PHASER · mockups": layout 1 in Lime (round 1), then the Waves visualiser (round 2, 0.0.3). It uses the ODD DIODE family look, with the SpaceKidLabs logo beside the title.
 
 ## Build
 
