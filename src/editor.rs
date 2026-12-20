@@ -414,9 +414,9 @@ fn switch(ui: &mut Ui, at: At, right: f32, cy: f32, name: &str, on: bool, id: &s
     resp.clicked()
 }
 
-/// A tick box, the switch's name and a few words on what it does. The whole row clicks.
-fn tick_row(ui: &mut Ui, at: At, cy: f32, name: &str, what: &str, on: bool, hint: &str) -> bool {
-    let rect = at.r(20., cy - 11., 308., 22.);
+/// A tick box and the switch's name (what it does is in the hover tip). The whole row clicks.
+fn tick_row(ui: &mut Ui, at: At, cy: f32, name: &str, on: bool, hint: &str) -> bool {
+    let rect = at.r(20., cy - 11., 160., 22.);
     let resp = ui.interact(rect, Id::new(("tick", name)), Sense::click()).on_hover_text(hint);
     let painter = ui.painter();
     if resp.hovered() {
@@ -431,7 +431,6 @@ fn tick_row(ui: &mut Ui, at: At, cy: f32, name: &str, what: &str, on: bool, hint
         painter.rect_stroke(b, 0, Stroke::new(1.5, INK), StrokeKind::Inside);
     }
     spaced(ui, at.p(52., cy), Align2::LEFT_CENTER, name, wide(10.5), if on { INK } else { INK_SOFT }, 0.8);
-    painter.text(at.p(152., cy), Align2::LEFT_CENTER, what, bold(12.), INK_DIM);
     resp.clicked()
 }
 
@@ -543,16 +542,16 @@ fn show(ui: &mut Ui, setter: &ParamSetter, p: &PhaserParams, shared: &Shared, vi
     }
     hair(ui, at, 302.);
 
-    // ---- /// ANALOG: a tick box per switch, with what it does
+    // ---- /// ANALOG: a tick box per switch
     spaced(ui, at.p(24., 320.), Align2::LEFT_CENTER, "/// ANALOG", wide(11.), INK, 2.2);
-    let switches: [(&str, &str, &BoolParam, &str); 3] = [
-        ("IRON", "soft low saturation", &p.iron, "Iron: an input transformer. The lows saturate softly and thicken"),
-        ("ROUND", "rounder, darker peaks", &p.round, "Round: a softer, darker feedback loop, so the peaks are rounder"),
-        ("DARK TOP", "air above 6 kHz stays dry", &p.dark, "Dark top: the notches stop at 6 kHz and the air above stays dry"),
+    let switches: [(&str, &BoolParam, &str); 3] = [
+        ("IRON", &p.iron, "Iron: an input transformer. The lows saturate softly and thicken"),
+        ("ROUND", &p.round, "Round: a softer, darker feedback loop, so the peaks are rounder"),
+        ("DARK TOP", &p.dark, "Dark top: the notches stop at 6 kHz and the air above stays dry"),
     ];
-    for (i, (name, what, param, hint)) in switches.into_iter().enumerate() {
+    for (i, (name, param, hint)) in switches.into_iter().enumerate() {
         let on = param.value();
-        if tick_row(ui, at, 343. + i as f32 * 25., name, what, on, hint) {
+        if tick_row(ui, at, 343. + i as f32 * 25., name, on, hint) {
             set(setter, param, !on);
         }
     }
@@ -746,9 +745,9 @@ fn waves(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View
         }
     }
 
-    // HITS: the input's envelope over the last SPAN_S, under the tag, newest at the right.
+    // HITS: the input's envelope over the last SPAN_S, top right, newest at the right.
     if p.motion.value() == MotionParam::Hits {
-        let fl = frame.top() + 46.;
+        let fl = frame.top() + 30.;
         let back = (SPAN_S * sr / MOTION_STEP as f32) as usize;
         let w = 160.;
         let pts: Vec<Pos2> = (0..=back).map(|k| {
@@ -759,7 +758,6 @@ fn waves(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View
             painter.add(Shape::convex_polygon(vec![s[0], s[1], pos2(s[1].x, fl), pos2(s[0].x, fl)], INK_DIM, Stroke::NONE));
         }
         painter.line_segment([pos2(frame.right() - 26. - w, fl), pos2(frame.right() - 26., fl)], Stroke::new(1., INK));
-        spaced(ui, pos2(frame.right() - 32. - w, fl - 5.), Align2::RIGHT_CENTER, "HITS", bold(9.), INK_DIM, 1.);
     }
 
     // frequency under the front ridge, and its stages' ticks
@@ -774,22 +772,6 @@ fn waves(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View
             ui.painter().line_segment([pos2(x, base + 5.), pos2(x, base + 12.)], Stroke::new(2., INK));
         }
     }
-
-    let tag = match p.motion.value() {
-        MotionParam::Free => format!("FREE · {:.2} HZ", p.rate.value()),
-        MotionParam::Sync => format!("SYNC · {} · {:.0} BPM", p.sync.value().label(), tempo),
-        MotionParam::Hits => format!("HITS · GLIDE {:.0} MS", p.glide.value()),
-    };
-    let tag = if p.dual.value() { format!("{tag} · DUAL") } else { tag };
-    spaced(ui, pos2(frame.right() - 26., frame.top() + 15.), Align2::RIGHT_CENTER, &tag, wide(10.), INK, 2.);
-    // The sweep now: the first chain's stages' middle (log mean), each side.
-    let mid_of = |h: &[f32]| {
-        let fc = &h[(MOTION - 1) * FC..(MOTION - 1) * FC + n];
-        (fc.iter().map(|f| f.max(1.).ln()).sum::<f32>() / n as f32).exp()
-    };
-    let now = format!("L {}  ·  R {}", hz(mid_of(&view.l)).to_uppercase(), hz(mid_of(&view.r)).to_uppercase());
-    spaced(ui, pos2(frame.left() + 34., frame.top() + 15.), Align2::LEFT_CENTER, &now, bold(10.5), INK_DIM, 1.2);
-    spaced(ui, pos2(frame.left() + 34., frame.top() + 33.), Align2::LEFT_CENTER, "NOW IN FRONT  ·  R DASHED  ·  BARS HEAVIER", bold(9.), INK_DIM, 1.);
 
     cham_stroke(ui, frame, c, Stroke::new(1.5, INK));
 }
