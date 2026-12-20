@@ -24,9 +24,9 @@ SpaceKidLabs' own phaser. It's a clean chain of allpass stages (4, 8 or 12, or t
 
 The output is trimmed by the mix's power, so it stays about as loud as the dry sound at any Feedback, Stages or Dual setting. On the ear-test clip, every preset is within 2 dB of dry.
 
-**Waves** (0.0.3) shows the phaser's response as ridges in depth: the front ridge is now, and each one behind is a moment further back, up to 2.4 seconds. Across is frequency on a log scale, up is level, so the valleys are the notches. It's worked out from each moment's own stage frequencies, drift included. The left side is the solid line; the right side is dashed on every third ridge. The ridge a host bar starts on is drawn heavier, the ticks under the front ridge are the stages now, and in Hits mode the input's envelope runs under the mode tag.
+**Waves** (0.0.3) shows the phaser's response as ridges in depth: the front ridge is now, and each one behind is a moment further back, up to 2.4 seconds. Across is frequency on a log scale, up is level, so the valleys are the notches. It's worked out from each moment's own stage frequencies, drift included. The left side is the solid line; the right side is dashed on every third ridge. The ridge a host bar starts on is drawn heavier, the ticks under the front ridge are the stages now, and in Hits mode the input's envelope runs under the mode tag. It only moves while sound comes in or rings out (0.4 s after the last sound above −100 dBFS); in silence it holds still.
 
-**Bypass** (0.0.3) is in the top bar and is also the host's bypass. It fades to the dry sound over 20 ms; the phaser keeps running behind it, so it comes back mid-sweep.
+**Bypass** (0.0.3) is in the top bar, laid out as ODD DIODE's (BYPASS, host tempo, preset, Save, Random), and is also the host's bypass. It fades to the dry sound over 20 ms; the phaser keeps running behind it, so it comes back mid-sweep.
 
 Each stage is a first-order allpass in trapezoidal form. Feedback comes from the last stage and is solved within the same sample (zero-delay), so the peaks stay in tune all the way up. With Round and Iron off there's no filter and no saturation anywhere. Nothing adds noise, so silence in, silence out. Each stage sits at its own fixed ratio of the sweep (0.62 to 1.55, like real parts), times a slow, smooth random wander. There is no latency.
 

@@ -265,6 +265,11 @@ pub fn controls(motion: MotionParam, rate: f32, sync: SyncParam, depth: f32, cen
 pub const MOTION: usize = 2048;
 pub const MOTION_STEP: u64 = 128;
 
+/// Below this (about −100 dBFS) the input and output count as silence.
+const SILENT: f32 = 1e-5;
+/// How long the window keeps moving after the sound stops (seconds).
+const QUIET_HOLD: f32 = 0.4;
+
 /// Stage frequencies kept per side per point (two chains of the most stages).
 pub const FC: usize = 2 * MAX_STAGES;
 
@@ -324,6 +329,9 @@ pub struct Phaser {
     /// How far bypass has faded in (0..1), and the step per sample (20 ms).
     bypassed: f32,
     fade: f32,
+    /// Samples since the input or output was last above SILENT: the window's history only
+    /// moves while there is sound (and for QUIET_HOLD after it, so the tail rings out).
+    quiet: u64,
     #[cfg(feature = "demo")]
     demo_t: u64,
 }
@@ -339,6 +347,7 @@ impl Default for Phaser {
             count: 0,
             bypassed: 0.,
             fade: 1. / (0.02 * 48_000.),
+            quiet: u64::MAX / 2,
             #[cfg(feature = "demo")]
             demo_t: 0,
         }
@@ -450,8 +459,11 @@ impl Plugin for Phaser {
             for (i, s) in frame.iter_mut().enumerate().take(2) {
                 *s = y[i];
             }
+            let loud = x[0].abs().max(x[1].abs()).max(wet[0].abs()).max(wet[1].abs());
+            self.quiet = if loud > SILENT { 0 } else { self.quiet.saturating_add(1) };
             self.count += 1;
-            if self.count % MOTION_STEP == 0 {
+            let sounding = self.quiet < (QUIET_HOLD * self.sample_rate) as u64;
+            if sounding && self.count % MOTION_STEP == 0 {
                 let w = self.shared.written.load(Relaxed) as usize % MOTION;
                 let now = self.engine.now;
                 for j in 0..FC {

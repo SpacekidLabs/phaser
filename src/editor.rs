@@ -7,8 +7,9 @@
 //! sections are 0.0.2's, from ear test round 4. Right: Waves, the phaser's response as ridges in
 //! depth (now in front, the last 2.4 seconds stacked behind), worked out from each moment's own
 //! (drifting) stage frequencies; left side solid, right side dashed; host bars mark their ridge. Bottom band: Depth, Centre,
-//! Feedback, Drift, Cross, Mix, Out. Header: title + SpaceKidLabs logo, the host tempo, ‹ preset →
-//! on an underline, Save, Random, BYPASS.
+//! Feedback, Drift, Cross, Mix, Out. Header (laid out as ODD DIODE's): title + SpaceKidLabs logo,
+//! BYPASS, the host tempo, ‹ preset → on an underline, Save, Random. Waves only moves while
+//! sound comes in or rings out; in silence it holds still.
 //!
 //! Laid out at 1200 × 640 points and zoomed to the window.
 
@@ -61,8 +62,11 @@ const SPAN_S: f32 = 2.4;
 const DEPTH: f32 = 250.;
 const SKEW: f32 = 110.;
 const AMP: f32 = 110.;
-/// The BYPASS button's left edge in the top bar.
-const BYPASS_X: f32 = 1080.;
+/// The top bar, as ODD DIODE's: BYPASS, the host tempo (where ODD DIODE has LOW / HIGH), the
+/// preset, Save and Random, the last ending at the right margin.
+const BYPASS_X: f32 = 572.;
+const HOST_X: f32 = 685.;
+const PRESET_X: f32 = 812.;
 const F0: f32 = 40.;
 const F1: f32 = 18_000.;
 
@@ -720,7 +724,7 @@ fn header(ui: &mut Ui, at: At, setter: &ParamSetter, p: &PhaserParams, shared: &
 
     // The host tempo: what SYNC follows.
     let tempo = f32::from_bits(shared.tempo.load(Relaxed));
-    let r = spaced(ui, at.p(538., HEAD / 2. - 3.), Align2::LEFT_CENTER, "HOST", bold(12.), INK_SOFT, 1.4);
+    let r = spaced(ui, at.p(HOST_X, HEAD / 2. - 3.), Align2::LEFT_CENTER, "HOST", bold(12.), INK_SOFT, 1.4);
     let r2 = spaced(ui, pos2(r.right() + 14., r.center().y), Align2::LEFT_CENTER, &format!("{tempo:.0} BPM"), bold(12.), INK, 1.4);
     ui.painter().rect_filled(Rect::from_min_size(pos2(r2.left(), r2.bottom() + 3.), vec2(r2.width(), 3.)), 0, INK);
 
@@ -730,7 +734,7 @@ fn header(ui: &mut Ui, at: At, setter: &ParamSetter, p: &PhaserParams, shared: &
     let shown = if clean.is_empty() { "(NO PRESET)".to_string() } else if dirty { format!("{} *", clean.to_uppercase()) } else { clean.to_uppercase() };
 
     // ‹ PRESET → on a thick underline.
-    let box_r = at.r(686., 12., 260., 34.);
+    let box_r = at.r(PRESET_X, 12., 260., 34.);
     ui.painter().rect_filled(Rect::from_min_size(box_r.left_bottom(), vec2(box_r.width(), 3.)), 0, INK);
     let prev = ui.interact(Rect::from_min_size(box_r.min, vec2(34., box_r.height())), Id::new("prev"), Sense::click());
     let next = ui.interact(Rect::from_min_size(box_r.right_top() - vec2(34., 0.), vec2(34., box_r.height())), Id::new("next"), Sense::click());
@@ -766,13 +770,13 @@ fn header(ui: &mut Ui, at: At, setter: &ParamSetter, p: &PhaserParams, shared: &
         view.library.refresh();
         view.popup = if matches!(view.popup, Popup::Menu) { Popup::None } else { Popup::Menu };
     }
-    let save = at.r(964., 12., 36., 36.);
+    let save = at.r(1088., 12., 36., 36.);
     let (r, ink) = icon_button(ui, save, "save");
     if r.on_hover_text("Save preset").clicked() {
         view.popup = Popup::Save(if FACTORY.iter().any(|q| q.name == clean) { String::new() } else { clean.clone() });
     }
     floppy(ui, save.center(), ink);
-    let dice = at.r(1016., 12., 36., 36.);
+    let dice = at.r(1140., 12., 36., 36.);
     let (r, ink) = icon_button(ui, dice, "random");
     if r.on_hover_text("Random: new motion, sweep, feedback, stages, drift, cross, analog and space (Mix and Out stay)").clicked() {
         random(setter, p, view);
