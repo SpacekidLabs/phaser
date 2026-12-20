@@ -70,6 +70,12 @@ const DUAL_POWER: f32 = 0.45;
 const SPACE_POWER: f32 = 0.9;
 /// ROUND: the feedback's ring grows as 1 / (1 − g²)^this (measured on the ear-test clip).
 const ROUND_RING: f32 = 0.6;
+/// Safety limit: the output never goes over this (0 dBFS). Below it nothing changes; above it
+/// the gain drops at once (no latency) and comes back over LIMIT_RELEASE seconds. On bass-heavy
+/// loops the lows under the sweep add up in phase with the dry sound (and feedback lifts them),
+/// so Dual or high Feedback could peak several dB over.
+pub const LIMIT: f32 = 1.0;
+const LIMIT_RELEASE: f32 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -356,6 +362,11 @@ pub struct Engine {
     w: usize,
     /// HITS release: the Glide it was worked out for, and its coefficient.
     glide: (f32, f32),
+    /// Safety limit: the peak it follows (only ever above LIMIT while it acts) and its release.
+    peak: f32,
+    a_limit: f32,
+    /// The safety limit's ceiling: LIMIT (0 dBFS) in the plugin; the Rack port raises it.
+    pub limit: f32,
     /// The output trim and the controls it was worked out for (mix, feedback, space, round, dual).
     trim: (f32, f32, f32, bool, bool, f32),
     pub now: Now,
@@ -380,6 +391,9 @@ impl Engine {
             orbit_ph: 0.,
             w: 0,
             glide: (f32::NAN, 0.),
+            peak: 0.,
+            a_limit: (-1. / (LIMIT_RELEASE * sr)).exp(),
+            limit: LIMIT,
             trim: (f32::NAN, f32::NAN, f32::NAN, false, false, 1.),
             now: Now::default(),
         }
@@ -397,6 +411,7 @@ impl Engine {
             s.space_lp = 0.;
         }
         self.env = 0.;
+        self.peak = 0.;
     }
 
     /// Works out the stage tunings for where the sweep is now (before the first sample).
@@ -567,6 +582,16 @@ impl Engine {
         for k in 0..2 {
             y[k] = (a * dry[k] + b * wet[k]) * trim * c.output;
         }
+        // Safety limit, both sides together: a peak follower that jumps up at once and falls with
+        // the release; while it is above LIMIT the gain brings it back to LIMIT.
+        let p = y[0].abs().max(y[1].abs());
+        self.peak = if p > self.peak { p } else { self.peak * self.a_limit };
+        if self.peak > self.limit {
+            // (Clamped too: |y|·limit/|y| can round a hair over the limit.)
+            let g = self.limit / self.peak;
+            y[0] = (y[0] * g).clamp(-self.limit, self.limit);
+            y[1] = (y[1] * g).clamp(-self.limit, self.limit);
+        }
         if !stereo {
             y[1] = y[0];
         }
@@ -641,7 +666,19 @@ mod tests {
     fn loud_input_at_full_feedback_stays_bounded() {
         let c = Controls { feedback: MAX_FEEDBACK, stages: 12, ..Default::default() };
         let y = run(&c, |t| (TAU * 110. * t).sin(), 2.);
-        assert!(y.iter().all(|f| f[0].is_finite() && f[0].abs() < 8.));
+        assert!(y.iter().all(|f| f[0].is_finite() && f[0].abs() <= LIMIT));
+    }
+
+    #[test]
+    fn never_over_0_dbfs_and_untouched_below() {
+        // A loud low tone at full feedback with Dual: the lows add up far over 0 dBFS unlimited.
+        let c = Controls { feedback: MAX_FEEDBACK, dual: true, ..Default::default() };
+        let y = run(&c, |t| 0.9 * (TAU * 50. * t).sin(), 2.);
+        assert!(y.iter().all(|f| f[0].abs() <= LIMIT && f[1].abs() <= LIMIT));
+        assert!(y.iter().any(|f| f[0].abs() > 0.95 * LIMIT));
+        // Quiet: the limit never acts, so the output is exactly the engine's.
+        let q = run(&Controls::default(), |t| 0.05 * noise(t), 1.);
+        assert!(q.iter().all(|f| f[0].abs() < 0.5));
     }
 
     #[test]
@@ -664,7 +701,7 @@ mod tests {
     fn round_loop_at_full_feedback_stays_bounded() {
         let c = Controls { feedback: MAX_FEEDBACK, stages: 12, round: true, iron: true, space: 1., ..Default::default() };
         let y = run(&c, |t| (TAU * 110. * t).sin(), 2.);
-        assert!(y.iter().all(|f| f[0].is_finite() && f[0].abs() < 8.));
+        assert!(y.iter().all(|f| f[0].is_finite() && f[0].abs() <= LIMIT));
     }
 
     #[test]

@@ -24,6 +24,8 @@ A SpaceKidLabs phaser: a clean chain of allpass stages (4, 8 or 12, or two chain
 
 The output is trimmed by the mix's power, so it stays about as loud as the dry sound at any Feedback, Stages or Dual setting. On the ear-test clip, every preset is within 2 dB of dry.
 
+A safety limit keeps the output at or under 0 dBFS. On bass-heavy material the lows under the sweep add up in phase with the dry sound, and Feedback lifts them, so Dual or high Feedback could otherwise peak several dB over. Below 0 dBFS it does nothing; above it the level drops at once (no latency) and comes back over 100 ms. On a loud trap loop it acts only on Dual Bars, 0.6 % of the time.
+
 The window, **Waves**, shows the phaser's response as ridges in depth: the front ridge is now, and each one behind is a moment further back, up to 2.4 seconds. Across is frequency on a log scale, up is level, so the valleys are the notches. It's worked out from each moment's own stage frequencies, drift included. The left side is the solid line; the right side is dashed on every third ridge. The ridge a host bar starts on is drawn heavier, the ticks under the front ridge are the stages now, and in Hits mode the input's envelope runs along the top right. There are no captions on it, only the 100 / 1k / 10k scale. It only moves while sound comes in or rings out (0.4 s after the last sound above −100 dBFS); in silence it holds still.
 
 **Bypass** is in the top bar, laid out as ODD DIODE's (BYPASS, host tempo, preset, Save, Random), and is also the host's bypass. It fades to the dry sound over 20 ms; the phaser keeps running behind it, so it comes back mid-sweep.
