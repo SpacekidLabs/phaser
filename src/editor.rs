@@ -14,7 +14,7 @@
 //! Laid out at 1200 × 640 points and zoomed to the window.
 
 use crate::dsp::Rng;
-use crate::phaser::response;
+use crate::phaser::{freq_warp, response_warped, stage_warp};
 use crate::presets::{self, Library, Preset, FACTORY};
 use crate::update_check::{BannerStyle, UpdateCheck};
 use crate::{MotionParam, PhaserParams, Shared, StagesParam, SyncParam, FC, MOTION, MOTION_STEP};
@@ -88,6 +88,13 @@ struct View {
     ridges: Vec<(u64, Box<[[f32; RIDGE_PTS]; 2]>)>,
     /// The Feedback, stages, Dual, sample rate and Dark Top the ridges were drawn with.
     drawn_with: (u32, usize, bool, u32, bool),
+    /// The front ridge and the history point it was drawn from (kept while no new point comes,
+    /// so in silence the window works nothing out).
+    front: (u64, Box<[[f32; RIDGE_PTS]; 2]>),
+    /// How many points the history had at the last read, and each ridge point's frequency and
+    /// its warp at the sample rate in `drawn_with`.
+    read_at: u64,
+    freqs: Box<[(f32, f32); RIDGE_PTS]>,
     library: Library,
     popup: Popup,
     loaded: Option<Preset>,
@@ -103,6 +110,9 @@ pub fn create(p: Arc<PhaserParams>, shared: Arc<Shared>) -> Option<Box<dyn Edito
         env: Box::new([0.; MOTION]),
         ridges: (0..RIDGES + 4).map(|_| (u64::MAX, Box::new([[0.; RIDGE_PTS]; 2]))).collect(),
         drawn_with: (u32::MAX, 0, false, 0, false),
+        front: (u64::MAX, Box::new([[0.; RIDGE_PTS]; 2])),
+        read_at: u64::MAX,
+        freqs: Box::new([(0., 0.); RIDGE_PTS]),
         library: Library::user(),
         popup: Popup::None,
         loaded: None,
@@ -629,7 +639,12 @@ fn knob<P: Param>(ui: &mut Ui, at: At, x: f32, mid: f32, label: &str, id: &str, 
 /// frequency (log), up is level: the valleys are the notches. Left side solid, right side dashed
 /// (on every third ridge, so it stays readable). The ridge a host bar starts on is drawn heavier.
 fn waves(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View) {
-    let written = shared.read(&mut view.l, &mut view.r, &mut view.env);
+    // Only copy the history when the audio thread has added to it (it stands still in silence).
+    let written = shared.written.load(Relaxed);
+    if written != view.read_at {
+        view.read_at = shared.read(&mut view.l, &mut view.r, &mut view.env);
+    }
+    let written = view.read_at;
     let frame = at.r(MAP[0], MAP[1], MAP[2], MAP[3]);
     let c = 22.;
     // grid
@@ -660,11 +675,21 @@ fn waves(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View
         for r in view.ridges.iter_mut() {
             r.0 = u64::MAX;
         }
+        view.front.0 = u64::MAX;
+        for (i, fw) in view.freqs.iter_mut().enumerate() {
+            let f = F0 * (F1 / F0).powf(i as f32 / (RIDGE_PTS - 1) as f32);
+            *fw = (f, freq_warp(f, sr));
+        }
     }
-    let freqs: [f32; RIDGE_PTS] = std::array::from_fn(|i| F0 * (F1 / F0).powf(i as f32 / (RIDGE_PTS - 1) as f32));
+    let freqs = &*view.freqs;
     let level = |fc: &[f32], out: &mut [f32; RIDGE_PTS]| {
-        for (o, &f) in out.iter_mut().zip(freqs.iter()) {
-            let db = 20. * (response(f, fc, n, dual, g, 1., 1., sr, dark) + 1e-6).log10();
+        // Each stage's warp once per ridge, not once per point.
+        let mut inv = [0f32; FC];
+        for (w, &c) in inv.iter_mut().zip(fc.iter()) {
+            *w = stage_warp(c, sr);
+        }
+        for (o, &(f, tf)) in out.iter_mut().zip(freqs.iter()) {
+            let db = 20. * (response_warped(f, tf, &inv, n, dual, g, 1., 1., dark) + 1e-6).log10();
             *o = ((db + 36.) / 42.).clamp(0., 1.);
         }
     };
@@ -678,10 +703,13 @@ fn waves(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View
         let back = newest.checked_sub(abs)?;
         (abs < written && back < MOTION as u64).then(|| MOTION - 1 - back as usize)
     };
-    let mut front = [[0f32; RIDGE_PTS]; 2];
-    if let Some(i) = index(newest) {
-        level(&view.l[i * FC..(i + 1) * FC], &mut front[0]);
-        level(&view.r[i * FC..(i + 1) * FC], &mut front[1]);
+    if view.front.0 != newest {
+        if let Some(i) = index(newest) {
+            let mut lv = [[0f32; RIDGE_PTS]; 2];
+            level(&view.l[i * FC..(i + 1) * FC], &mut lv[0]);
+            level(&view.r[i * FC..(i + 1) * FC], &mut lv[1]);
+            view.front = (newest, Box::new(lv));
+        }
     }
     let slots = view.ridges.len() as u64;
     let mut shown: Vec<Option<(u64, usize)>> = vec![None; RIDGES];
@@ -709,7 +737,7 @@ fn waves(ui: &mut Ui, at: At, p: &PhaserParams, shared: &Shared, view: &mut View
     let painter = ui.painter().clone();
     for j in (0..RIDGES).rev() {
         let (lv, abs): (&[[f32; RIDGE_PTS]; 2], u64) = if j == 0 {
-            (&front, newest)
+            (&view.front.1, newest)
         } else {
             match shown[j] {
                 Some((abs, slot)) => (&view.ridges[slot].1, abs),

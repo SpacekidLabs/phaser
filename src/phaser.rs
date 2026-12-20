@@ -177,23 +177,41 @@ pub fn sweep_hz(u: f32, depth: f32, centre: f32) -> f32 {
 
 /// The phaser's response at `f` Hz as the engine mixes it (dry `a` + phased `b`), for chains of
 /// `n` stages at `fc` (two chains when `dual`), relative to the response at 0 Hz. `sr` gives the
-/// trapezoidal stages' warping. Used by the window.
+/// trapezoidal stages' warping. Used by the tests; the window uses `response_warped`.
 #[allow(clippy::too_many_arguments)]
 pub fn response(f: f32, fc: &[f32], n: usize, dual: bool, g: f32, a: f32, b: f32, sr: f32, dark: bool) -> f32 {
-    let tf = (PI * f.min(sr * 0.49) / sr).tan();
+    let inv: Vec<f32> = fc.iter().map(|&c| stage_warp(c, sr)).collect();
+    response_warped(f, freq_warp(f, sr), &inv, n, dual, g, a, b, dark)
+}
+
+/// A frequency's trapezoidal warp, for `response_warped`.
+pub fn freq_warp(f: f32, sr: f32) -> f32 {
+    (PI * f.min(sr * 0.49) / sr).tan()
+}
+
+/// A stage's trapezoidal warp, inverted, for `response_warped`.
+pub fn stage_warp(fc: f32, sr: f32) -> f32 {
+    1. / (PI * fc.min(sr * 0.45) / sr).tan()
+}
+
+/// `response` with the warps worked out beforehand: `tf` = freq_warp(f), `inv` = each stage's
+/// stage_warp. The window draws thousands of points a frame from the same stages and frequencies,
+/// so it works those out once instead of per point.
+#[allow(clippy::too_many_arguments)]
+pub fn response_warped(f: f32, tf: f32, inv: &[f32], n: usize, dual: bool, g: f32, a: f32, b: f32, dark: bool) -> f32 {
     let chain = |list: &[f32]| {
-        let ph: f32 = list.iter().map(|&c| -2. * (tf / (PI * c.min(sr * 0.45) / sr).tan()).atan()).sum();
-        let (hr, hi) = (ph.cos(), ph.sin());
+        let ph: f32 = list.iter().map(|&w| -2. * (tf * w).atan()).sum();
+        let (hi, hr) = ph.sin_cos();
         let (dr, di) = (1. - g * hr, -g * hi);
         let den = dr * dr + di * di;
         ((hr * dr + hi * di) / den, (hi * dr - hr * di) / den)
     };
     let (wr, wi) = if dual {
-        let (ar, ai) = chain(&fc[..n]);
-        let (br, bi) = chain(&fc[n..2 * n]);
+        let (ar, ai) = chain(&inv[..n]);
+        let (br, bi) = chain(&inv[n..2 * n]);
         ((ar + br) / 2., (ai + bi) / 2.)
     } else {
-        chain(&fc[..n])
+        chain(&inv[..n])
     };
     // DARK TOP: the phased sound through 1 / (1 + j f / DARK_HZ).
     let (wr, wi) = if dark {
@@ -336,6 +354,10 @@ pub struct Engine {
     /// ORBIT's own turn in HITS, cycles.
     orbit_ph: f64,
     w: usize,
+    /// HITS release: the Glide it was worked out for, and its coefficient.
+    glide: (f32, f32),
+    /// The output trim and the controls it was worked out for (mix, feedback, space, round, dual).
+    trim: (f32, f32, f32, bool, bool, f32),
     pub now: Now,
 }
 
@@ -357,6 +379,8 @@ impl Engine {
             a_space: pole(SPACE_HZ),
             orbit_ph: 0.,
             w: 0,
+            glide: (f32::NAN, 0.),
+            trim: (f32::NAN, f32::NAN, f32::NAN, false, false, 1.),
             now: Now::default(),
         }
     }
@@ -380,17 +404,22 @@ impl Engine {
         self.tick = 0;
         self.iron_m = if c.iron { 1. } else { 0. };
         self.dark_m = if c.dark { 1. } else { 0. };
-        let u = self.positions([0., 0.], c, &Transport::default(), false);
+        let u = self.positions([0., 0.], c, &Transport::default(), false, true);
         self.tune(u, c);
     }
 
     /// Sweep positions 0..1 per side. `advance`: move the LFO / envelope on by one sample.
-    fn positions(&mut self, x: [f32; 2], c: &Controls, t: &Transport, advance: bool) -> [f32; 2] {
+    /// `want`: work the positions out (only needed when the stages are tuned, every COEF_EVERY
+    /// samples); without it only the LFO / envelope moves on.
+    fn positions(&mut self, x: [f32; 2], c: &Controls, t: &Transport, advance: bool, want: bool) -> [f32; 2] {
         let cosu = |p: f64| 0.5 - 0.5 * (TAU * p.rem_euclid(1.) as f32).cos();
         match c.motion {
             Motion::Free => {
                 if advance {
                     self.phase = (self.phase + c.rate as f64 / self.sr as f64).rem_euclid(1.);
+                }
+                if !want {
+                    return [0.; 2];
                 }
                 [cosu(self.phase), cosu(self.phase + c.cross as f64 * 0.5)]
             }
@@ -402,13 +431,26 @@ impl Engine {
                         None => (self.phase + t.tempo.max(20.) as f64 / 60. / beats / self.sr as f64).rem_euclid(1.),
                     };
                 }
+                if !want {
+                    return [0.; 2];
+                }
                 [cosu(self.phase), cosu(self.phase + c.cross as f64 * 0.5)]
             }
             Motion::Hits => {
                 if advance {
                     let level = x[0].abs().max(x[1].abs());
-                    let k = if level > self.env { self.att } else { coef(self.sr, c.glide) };
+                    let k = if level > self.env {
+                        self.att
+                    } else {
+                        if self.glide.0 != c.glide {
+                            self.glide = (c.glide, coef(self.sr, c.glide));
+                        }
+                        self.glide.1
+                    };
                     self.env += (level - self.env) * k;
+                }
+                if !want {
+                    return [0.; 2];
                 }
                 let e = (self.env / c.sens.max(1e-4)).min(1.).powf(0.7);
                 // Cross 0: the right a touch off the left (as ENV SMOOTH); 100 %: the mirror.
@@ -445,7 +487,7 @@ impl Engine {
     /// One frame. `channels` is 1 or 2.
     pub fn process(&mut self, x: [f32; 2], channels: usize, c: &Controls, t: &Transport) -> [f32; 2] {
         let input = if channels == 1 { [x[0], x[0]] } else { x };
-        let u = self.positions(input, c, t, true);
+        let u = self.positions(input, c, t, true, self.tick == 0);
         if self.tick == 0 {
             self.tune(u, c);
         }
@@ -458,12 +500,16 @@ impl Engine {
         let a = (2. * (1. - c.mix)).min(1.);
         let b = (2. * c.mix).min(1.);
         let space = c.space.clamp(0., 1.);
-        // Dual averages two chains that are not in step, so the phased part carries less power;
-        // SPACE's reflections add some.
-        // ROUND's darker, saturating loop rings less than the clean one.
-        let ring = (1. - g * g).powf(if c.round { ROUND_RING } else { 1. });
-        let wet_power = if c.dual { DUAL_POWER } else { 1. } / ring * (1. + SPACE_POWER * space * space);
-        let trim = TRIM / (a * a + b * b * wet_power).sqrt().max(0.3);
+        let key = (c.mix, g, space, c.round, c.dual);
+        if (self.trim.0, self.trim.1, self.trim.2, self.trim.3, self.trim.4) != key {
+            // Dual averages two chains that are not in step, so the phased part carries less power;
+            // SPACE's reflections add some.
+            // ROUND's darker, saturating loop rings less than the clean one.
+            let ring = (1. - g * g).powf(if c.round { ROUND_RING } else { 1. });
+            let wet_power = if c.dual { DUAL_POWER } else { 1. } / ring * (1. + SPACE_POWER * space * space);
+            self.trim = (c.mix, g, space, c.round, c.dual, TRIM / (a * a + b * b * wet_power).sqrt().max(0.3));
+        }
+        let trim = self.trim.5;
         self.iron_m += ((if c.iron { 1. } else { 0. }) - self.iron_m) * self.fade;
         self.dark_m += ((if c.dark { 1. } else { 0. }) - self.dark_m) * self.fade;
         let round = c.round.then_some(self.a_round);
