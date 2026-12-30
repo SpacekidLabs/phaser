@@ -15,6 +15,7 @@ use std::sync::{
 pub mod dsp;
 mod editor;
 pub mod phaser;
+mod folders;
 pub mod presets;
 mod update_check;
 
